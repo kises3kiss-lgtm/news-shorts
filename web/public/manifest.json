@@ -1,0 +1,11 @@
+{
+  "name": "NewsShorts — 실시간 속보 쇼츠",
+  "short_name": "속보쇼츠",
+  "description": "전세계 및 국내 실시간 주요 속보를 쇼츠처럼 자동넘기기로 보는 뉴스 앱",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#090A0C",
+  "theme_color": "#090A0C",
+  "lang": "ko"
+}

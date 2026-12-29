@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#090A0C" />
+  <meta name="description" content="전세계 및 국내 주요뉴스와 실시간 속보를 쇼츠처럼 자동넘기기로 보고, 동일 주제 노출 억제와 좋아요/싫어요 관심사 트래킹을 지원합니다." />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>속보쇼츠 — 주요뉴스 &amp; 실시간 속보</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23090A0C'/%3E%3Crect x='6' y='6' width='20' height='4' rx='2' fill='%23E12D39'/%3E%3Crect x='6' y='14' width='16' height='3' rx='1.5' fill='%23F5F4F0'/%3E%3Crect x='6' y='20' width='12' height='3' rx='1.5' fill='%23F5F4F0' fill-opacity='.6'/%3E%3C/svg%3E" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@400;500;700;800&family=Newsreader:opsz,wght@6..72,600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="ambient-bg" class="ambient-bg" aria-hidden="true"></div>
+
+  <main class="viewport-shell">
+    <!-- Desktop keyboard helper -->
+    <aside class="desktop-hint" aria-label="키보드 단축키">
+      <div class="desktop-brand">
+        <span class="brand-mark">속보쇼츠</span>
+        <p class="desktop-sub">주요뉴스 &amp; 실시간 속보 자동넘기기</p>
+      </div>
+      <div class="desktop-shortcuts">
+        <div><kbd>↑</kbd> <kbd>↓</kbd> 이전 / 다음 속보</div>
+        <div><kbd>Space</kbd> 자동넘기기 일시정지</div>
+        <div><kbd>L</kbd> / <kbd>D</kbd> 좋아요 / 싫어요</div>
+        <div><kbd>T</kbd> 해외 뉴스 원문 / 번역</div>
+        <div><kbd>S</kbd> 기사 저장</div>
+      </div>
+    </aside>
+
+    <!-- Mobile-First Vertical Shorts Stage -->
+    <section class="shorts-stage" id="shorts-stage" aria-label="실시간 속보 쇼츠 피드">
+      <!-- Top Auto-Advance Progress Bar -->
+      <div class="progress-track" aria-hidden="true">
+        <div id="progress-fill" class="progress-fill"></div>
+      </div>
+
+      <!-- Top Overlay HUD -->
+      <header class="top-hud">
+        <!-- Row 1: Primary Mode Switch (주요뉴스 / 실시간) + Actions -->
+        <div class="hud-row">
+          <div class="mode-switch" role="tablist" aria-label="피드 모드">
+            <button id="tab-major" class="mode-tab active" data-mode="major" role="tab" aria-selected="true" type="button">
+              주요뉴스
+            </button>
+            <button id="tab-live" class="mode-tab" data-mode="live" role="tab" aria-selected="false" type="button">
+              <span class="live-dot" aria-hidden="true"></span>
+              실시간
+            </button>
+          </div>
+
+          <div class="hud-actions">
+            <span id="slide-counter" class="slide-counter" aria-live="polite">-- / --</span>
+            <button id="btn-interests" class="icon-btn" type="button" title="내 관심사 트래킹" aria-label="내 관심사 트래킹">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="4" y1="21" x2="4" y2="14" />
+                <line x1="4" y1="10" x2="4" y2="3" />
+                <line x1="12" y1="21" x2="12" y2="12" />
+                <line x1="12" y1="8" x2="12" y2="3" />
+                <line x1="20" y1="21" x2="20" y2="16" />
+                <line x1="20" y1="12" x2="20" y2="3" />
+                <line x1="1" y1="14" x2="7" y2="14" />
+                <line x1="9" y1="8" x2="15" y2="8" />
+                <line x1="17" y1="16" x2="23" y2="16" />
+              </svg>
+              <span id="interest-badge" class="badge badge-accent hidden">0</span>
+            </button>
+            <button id="btn-bookmarks" class="icon-btn" type="button" title="저장한 기사" aria-label="저장한 기사">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" />
+              </svg>
+              <span id="bookmark-badge" class="badge hidden">0</span>
+            </button>
+            <button id="btn-refresh" class="icon-btn" type="button" title="지금 새로고침" aria-label="지금 새로고침">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                <polyline points="21 3 21 9 15 9" />
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- Row 2: Compact Category Chips + Same-Topic Exposure Reduction Toggle -->
+        <nav class="category-strip" id="category-strip" aria-label="뉴스 카테고리 및 중복 필터">
+          <button class="cat-chip active" data-category="all" type="button">전체</button>
+          <button class="cat-chip" data-category="kr" type="button">국내</button>
+          <button class="cat-chip" data-category="en" type="button">해외·번역</button>
+          <button class="cat-chip" data-category="economy" type="button">경제·테크</button>
+          <button id="btn-dedup" class="cat-chip dedup-chip is-on" type="button" aria-pressed="true" title="같은 주제 기사 노출 줄이기">
+            <span id="dedup-label">중복줄임 ON</span>
+          </button>
+        </nav>
+
+        <!-- Real-Time Incoming Stories Banner -->
+        <button id="new-stories-banner" class="new-stories-banner hidden" type="button">
+          실시간 새 속보 도착 · 보기
+        </button>
+      </header>
+
+      <!-- Vertical Scroll-Snap Shorts Feed -->
+      <div id="feed-container" class="feed-container" role="region" aria-label="속보 카드 목록">
+        <div class="loading-slide" id="loading-slide">
+          <div class="spinner"></div>
+          <p class="loading-title">실시간 전세계 속보를 불러오는 중</p>
+          <p class="loading-sub">국내·해외 주요 뉴스 수집 및 동일 주제 정리 중</p>
+        </div>
+      </div>
+
+      <!-- Right-Side Mobile Thumb Action Rail -->
+      <div class="action-rail" id="action-rail" aria-label="자동넘기기 및 관심사 반응">
+        <!-- Auto-Advance Toggle with Countdown Ring -->
+        <button id="btn-autoplay" class="rail-btn" type="button" aria-label="자동넘기기 일시정지 또는 재생">
+          <span class="rail-circle ring-host">
+            <svg class="ring-svg" viewBox="0 0 44 44" aria-hidden="true">
+              <circle class="ring-bg" cx="22" cy="22" r="19" />
+              <circle id="ring-progress" class="ring-fg" cx="22" cy="22" r="19" />
+            </svg>
+            <span id="autoplay-icon" class="rail-icon-inner">
+              <svg viewBox="0 0 24 24" fill="currentColor">
+                <rect x="6" y="5" width="4" height="14" rx="1" />
+                <rect x="14" y="5" width="4" height="14" rx="1" />
+              </svg>
+            </span>
+          </span>
+          <span id="autoplay-label" class="rail-label">8초</span>
+        </button>
+
+        <!-- Timer Interval Selector -->
+        <button id="btn-interval" class="rail-btn" type="button" aria-label="자동넘기기 간격 변경">
+          <span class="rail-circle">
+            <span id="interval-value" class="interval-text">8s</span>
+          </span>
+          <span class="rail-label">간격</span>
+        </button>
+
+        <!-- Like (Interest Boost) -->
+        <button id="btn-like" class="rail-btn" type="button" aria-label="좋아요 (관심사 반영)">
+          <span class="rail-circle">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3" />
+            </svg>
+          </span>
+          <span id="like-label" class="rail-label">좋아요</span>
+        </button>
+
+        <!-- Dislike (Reduce Similar Topic + Auto-Skip) -->
+        <button id="btn-dislike" class="rail-btn" type="button" aria-label="싫어요 (유사 주제 덜 보기)">
+          <span class="rail-circle">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M10 15v4a3 3 0 0 0 3 3l4-9V2H5.72a2 2 0 0 0-2 1.7l-1.38 9a2 2 0 0 0 2 2.3zm7-13h2.67A2.31 2.31 0 0 1 22 4v7a2.31 2.31 0 0 1-2.33 2H17" />
+            </svg>
+          </span>
+          <span id="dislike-label" class="rail-label">덜보기</span>
+        </button>
+
+        <!-- Original / Translation Toggle (Global EN items) -->
+        <button id="btn-translate" class="rail-btn hidden" type="button" aria-label="원문 또는 한국어 번역 보기">
+          <span class="rail-circle">
+            <span id="translate-code" class="lang-code">EN</span>
+          </span>
+          <span id="translate-label" class="rail-label">원문</span>
+        </button>
+
+        <!-- Bookmark -->
+        <button id="btn-save" class="rail-btn" type="button" aria-label="현재 기사 저장">
+          <span class="rail-circle">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" />
+            </svg>
+          </span>
+          <span id="save-label" class="rail-label">저장</span>
+        </button>
+      </div>
+
+      <!-- Subtle Hold-to-Pause Indicator -->
+      <div id="pause-indicator" class="pause-indicator hidden" aria-live="polite">일시정지됨</div>
+
+      <!-- Top Toast Notification (never overlaps headline/summary) -->
+      <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+      <!-- Sheet 1: Bookmarks Drawer -->
+      <div id="bookmarks-drawer" class="drawer hidden" role="dialog" aria-modal="true" aria-label="저장한 기사 목록">
+        <div class="drawer-backdrop" data-close-drawer="bookmarks"></div>
+        <div class="drawer-sheet">
+          <div class="drawer-header">
+            <h2>저장한 속보</h2>
+            <button class="icon-btn" type="button" data-close-drawer="bookmarks" aria-label="닫기">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="18" y1="6" x2="6" y2="18" />
+                <line x1="6" y1="6" x2="18" y2="18" />
+              </svg>
+            </button>
+          </div>
+          <div id="bookmarks-list" class="drawer-list"></div>
+        </div>
+      </div>
+
+      <!-- Sheet 2: Interest Tracking Profile Drawer -->
+      <div id="interests-drawer" class="drawer hidden" role="dialog" aria-modal="true" aria-label="내 관심사 트래킹">
+        <div class="drawer-backdrop" data-close-drawer="interests"></div>
+        <div class="drawer-sheet">
+          <div class="drawer-header">
+            <div>
+              <h2>내 관심사 트래킹</h2>
+              <p id="interest-stats" class="drawer-sub">좋아요 0건 · 싫어요 0건</p>
+            </div>
+            <div class="drawer-header-actions">
+              <button id="btn-reset-interests" class="text-danger-btn" type="button">초기화</button>
+              <button class="icon-btn" type="button" data-close-drawer="interests" aria-label="닫기">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <line x1="18" y1="6" x2="6" y2="18" />
+                  <line x1="6" y1="6" x2="18" y2="18" />
+                </svg>
+              </button>
+            </div>
+          </div>
+          <div id="interests-body" class="drawer-list"></div>
+        </div>
+      </div>
+
+      <!-- Sheet 3: Same-Topic Clustered Related Stories Drawer -->
+      <div id="related-drawer" class="drawer hidden" role="dialog" aria-modal="true" aria-label="같은 주제 관련 속보">
+        <div class="drawer-backdrop" data-close-drawer="related"></div>
+        <div class="drawer-sheet">
+          <div class="drawer-header">
+            <div>
+              <h2>같은 주제 묶음 기사</h2>
+              <p class="drawer-sub">중복 노출을 줄이기 위해 하나로 묶어둔 다른 언론사 기사입니다</p>
+            </div>
+            <button class="icon-btn" type="button" data-close-drawer="related" aria-label="닫기">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="18" y1="6" x2="6" y2="18" />
+                <line x1="6" y1="6" x2="18" y2="18" />
+              </svg>
+            </button>
+          </div>
+          <div id="related-list" class="drawer-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Desktop Up/Down Stepper Controls -->
+    <div class="desktop-nav" aria-label="카드 이동">
+      <button id="btn-prev" class="nav-arrow" type="button" title="이전 속보 (↑)" aria-label="이전 속보">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="18 15 12 9 6 15" />
+        </svg>
+      </button>
+      <button id="btn-next" class="nav-arrow" type="button" title="다음 속보 (↓)" aria-label="다음 속보">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="6 9 12 15 18 9" />
+        </svg>
+      </button>
+    </div>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

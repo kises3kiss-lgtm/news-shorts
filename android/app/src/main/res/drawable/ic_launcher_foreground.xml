@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Top Crimson Breaking Progress Bar -->
+    <path
+        android:fillColor="#E12D39"
+        android:pathData="M26,31 L82,31 C84.2,31 86,32.8 86,35 L86,39 C86,41.2 84.2,43 82,43 L26,43 C23.8,43 22,41.2 22,39 L22,35 C22,32.8 23.8,31 26,31 Z" />
+    <!-- Primary Headline Bar -->
+    <path
+        android:fillColor="#F5F4F0"
+        android:pathData="M26,51 L70,51 C72.2,51 74,52.8 74,55 L74,57 C74,59.2 72.2,61 70,61 L26,61 C23.8,61 22,59.2 22,57 L22,55 C22,52.8 23.8,51 26,51 Z" />
+    <!-- Secondary Summary Bar -->
+    <path
+        android:fillColor="#B8B6B0"
+        android:pathData="M26,68 L58,68 C60,68 61.5,69.5 61.5,71.5 L61.5,73.5 C61.5,75.5 60,77 58,77 L26,77 C24,77 22,75.5 22,73.5 L22,71.5 C22,69.5 24,68 26,68 Z" />
+    <!-- Shorts Play Triangle Accent -->
+    <path
+        android:fillColor="#E12D39"
+        android:pathData="M72,64 L85,72 L72,80 Z" />
+</vector>

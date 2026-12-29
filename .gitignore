@@ -1,0 +1,15 @@
+# Android / Gradle
+.gradle/
+build/
+**/build/
+local.properties
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# Python / Web cache
+.cache/
+__pycache__/
+*.pyc
+.DS_Store

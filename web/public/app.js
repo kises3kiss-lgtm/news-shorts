@@ -1,0 +1,1218 @@
+(() => {
+  "use strict";
+
+  const INTERVAL_PRESETS = [5, 8, 12, 15, 20];
+  const RING_CIRCUMFERENCE = 119.38;
+  const LIVE_POLL_MS = 45_000;
+
+  const STORAGE_KEYS = {
+    interval: "newsshorts_interval_sec",
+    autoplay: "newsshorts_autoplay",
+    dedup: "newsshorts_reduce_dup",
+    bookmarks: "newsshorts_bookmarks_v1",
+    preferences: "newsshorts_preferences_v1",
+  };
+
+  function emptyPreferences() {
+    return {
+      reactions: {},
+      keywords: {},
+      categories: {},
+      sources: {},
+      dislikedTopics: {},
+      updatedAt: 0,
+    };
+  }
+
+  function loadBool(key, fallback) {
+    try {
+      const v = localStorage.getItem(key);
+      if (v === null) return fallback;
+      return v === "true";
+    } catch {
+      return fallback;
+    }
+  }
+
+  function loadInterval() {
+    try {
+      const n = Number(localStorage.getItem(STORAGE_KEYS.interval));
+      if (INTERVAL_PRESETS.includes(n)) return n;
+    } catch {
+      // ignore
+    }
+    return 8;
+  }
+
+  function loadBookmarks() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.bookmarks);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function loadLocalPreferences() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.preferences);
+      if (!raw) return emptyPreferences();
+      const parsed = JSON.parse(raw);
+      return { ...emptyPreferences(), ...(parsed && typeof parsed === "object" ? parsed : {}) };
+    } catch {
+      return emptyPreferences();
+    }
+  }
+
+  const state = {
+    mode: "major", // "major" (주요뉴스) | "live" (실시간)
+    category: "all",
+    reduceDuplicates: loadBool(STORAGE_KEYS.dedup, true),
+    collapsedCount: 0,
+    rawItems: [],
+    items: [],
+    knownIds: new Set(),
+    newlyAddedIds: new Set(),
+    pendingNewCount: 0,
+    activeIndex: 0,
+    updatedAt: 0,
+    autoplay: loadBool(STORAGE_KEYS.autoplay, true),
+    intervalSec: loadInterval(),
+    holdPaused: false,
+    openDrawer: null,
+    tabHidden: false,
+    elapsedMs: 0,
+    lastFrameTime: 0,
+    showOriginalIds: new Set(),
+    bookmarks: loadBookmarks(),
+    preferences: loadLocalPreferences(),
+    toastTimer: null,
+  };
+
+  const dom = {
+    ambientBg: document.getElementById("ambient-bg"),
+    feed: document.getElementById("feed-container"),
+    progressFill: document.getElementById("progress-fill"),
+    tabMajor: document.getElementById("tab-major"),
+    tabLive: document.getElementById("tab-live"),
+    slideCounter: document.getElementById("slide-counter"),
+    categoryStrip: document.getElementById("category-strip"),
+    btnDedup: document.getElementById("btn-dedup"),
+    dedupLabel: document.getElementById("dedup-label"),
+    newBanner: document.getElementById("new-stories-banner"),
+    btnRefresh: document.getElementById("btn-refresh"),
+    btnInterests: document.getElementById("btn-interests"),
+    interestBadge: document.getElementById("interest-badge"),
+    btnBookmarks: document.getElementById("btn-bookmarks"),
+    bookmarkBadge: document.getElementById("bookmark-badge"),
+    btnAutoplay: document.getElementById("btn-autoplay"),
+    autoplayIcon: document.getElementById("autoplay-icon"),
+    autoplayLabel: document.getElementById("autoplay-label"),
+    ringProgress: document.getElementById("ring-progress"),
+    btnInterval: document.getElementById("btn-interval"),
+    intervalValue: document.getElementById("interval-value"),
+    btnLike: document.getElementById("btn-like"),
+    likeLabel: document.getElementById("like-label"),
+    btnDislike: document.getElementById("btn-dislike"),
+    dislikeLabel: document.getElementById("dislike-label"),
+    btnTranslate: document.getElementById("btn-translate"),
+    translateCode: document.getElementById("translate-code"),
+    translateLabel: document.getElementById("translate-label"),
+    btnSave: document.getElementById("btn-save"),
+    saveLabel: document.getElementById("save-label"),
+    btnPrev: document.getElementById("btn-prev"),
+    btnNext: document.getElementById("btn-next"),
+    pauseIndicator: document.getElementById("pause-indicator"),
+    toast: document.getElementById("toast"),
+    bookmarksDrawer: document.getElementById("bookmarks-drawer"),
+    bookmarksList: document.getElementById("bookmarks-list"),
+    interestsDrawer: document.getElementById("interests-drawer"),
+    interestStats: document.getElementById("interest-stats"),
+    interestsBody: document.getElementById("interests-body"),
+    btnResetInterests: document.getElementById("btn-reset-interests"),
+    relatedDrawer: document.getElementById("related-drawer"),
+    relatedList: document.getElementById("related-list"),
+  };
+
+  let slideObserver = null;
+  let holdTimer = null;
+  let pointerStart = null;
+  let wheelLocked = false;
+
+  function persistBookmarks() {
+    try {
+      localStorage.setItem(STORAGE_KEYS.bookmarks, JSON.stringify(state.bookmarks));
+    } catch {
+      // ignore
+    }
+    updateBadges();
+  }
+
+  function persistPreferences() {
+    try {
+      localStorage.setItem(STORAGE_KEYS.preferences, JSON.stringify(state.preferences));
+    } catch {
+      // ignore
+    }
+    updateBadges();
+  }
+
+  function showToast(msg) {
+    dom.toast.textContent = msg;
+    dom.toast.classList.remove("hidden");
+    clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => {
+      dom.toast.classList.add("hidden");
+    }, 1900);
+  }
+
+  function formatRelativeTime(epochSec) {
+    if (!epochSec) return "방금 전";
+    const diff = Math.max(0, Math.floor(Date.now() / 1000) - epochSec);
+    if (diff < 60) return "방금 전";
+    if (diff < 3600) return `${Math.floor(diff / 60)}분 전`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)}시간 전`;
+    return `${Math.floor(diff / 86400)}일 전`;
+  }
+
+  function getMonogram(source) {
+    const clean = (source || "NEWS").trim();
+    if (clean.includes("연합뉴스")) return "YNA";
+    if (clean.includes("SBS")) return "SBS";
+    if (clean.includes("NYT")) return "NYT";
+    if (clean.includes("BBC")) return "BBC";
+    if (clean.includes("Guardian")) return "GDN";
+    if (clean.includes("France 24")) return "F24";
+    if (clean.includes("CNBC")) return "CNBC";
+    if (clean.includes("Al Jazeera")) return "AJ";
+    if (/^[A-Za-z0-9\s]+$/.test(clean)) {
+      const words = clean.split(/\s+/);
+      return words.length >= 2
+        ? `${words[0][0]}${words[1][0]}`.toUpperCase()
+        : clean.slice(0, 4).toUpperCase();
+    }
+    return clean.slice(0, 2);
+  }
+
+  function escapeHtml(str) {
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function isEffectivelyRunning() {
+    return (
+      state.autoplay &&
+      !state.holdPaused &&
+      !state.openDrawer &&
+      !state.tabHidden &&
+      state.items.length > 1
+    );
+  }
+
+  function updateBadges() {
+    const bmCount = state.bookmarks.length;
+    dom.bookmarkBadge.textContent = String(bmCount);
+    dom.bookmarkBadge.classList.toggle("hidden", bmCount === 0);
+
+    const reactCount = Object.keys(state.preferences.reactions || {}).length;
+    dom.interestBadge.textContent = String(reactCount);
+    dom.interestBadge.classList.toggle("hidden", reactCount === 0);
+  }
+
+  function updateDedupChip() {
+    dom.btnDedup.classList.toggle("is-on", state.reduceDuplicates);
+    dom.btnDedup.setAttribute("aria-pressed", String(state.reduceDuplicates));
+    if (state.reduceDuplicates) {
+      dom.dedupLabel.textContent =
+        state.collapsedCount > 0 ? `중복줄임 -${state.collapsedCount}` : "중복줄임 ON";
+    } else {
+      dom.dedupLabel.textContent = "중복줄임 OFF";
+    }
+  }
+
+  function scoreArticleLocal(item) {
+    const prefs = state.preferences;
+    let score = 0;
+    for (const kw of item.keywords || []) {
+      score += prefs.keywords?.[kw] || 0;
+    }
+    score += prefs.categories?.[item.category] || 0;
+    score += prefs.sources?.[item.source] || 0;
+    if (item.topicKey && prefs.dislikedTopics?.[item.topicKey]) {
+      score -= 6.0;
+    }
+    if (prefs.reactions?.[item.id] === "dislike") {
+      score -= 10.0;
+    }
+    return Math.round(score * 100) / 100;
+  }
+
+  function computeViewFromRaw() {
+    const sourcePool = state.rawItems.map((x) => ({ ...x }));
+
+    let pool = sourcePool;
+    if (state.category === "kr") {
+      pool = sourcePool.filter((x) => x.lang === "ko");
+    } else if (state.category === "en") {
+      pool = sourcePool.filter((x) => x.lang === "en");
+    } else if (state.category === "global") {
+      pool = sourcePool.filter((x) => x.region === "global");
+    } else if (state.category === "economy") {
+      pool = sourcePool.filter((x) => x.category === "economy");
+    }
+
+    let collapsed = 0;
+    if (state.reduceDuplicates) {
+      pool.sort((a, b) => (a.clusterRank || 0) - (b.clusterRank || 0) || (b.publishedAt || 0) - (a.publishedAt || 0));
+      const seen = new Set();
+      const deduped = [];
+      for (const item of pool) {
+        const tk = item.topicKey || item.id;
+        if (seen.has(tk)) {
+          collapsed += 1;
+          continue;
+        }
+        seen.add(tk);
+        deduped.push(item);
+      }
+      pool = deduped;
+    }
+
+    const now = Date.now() / 1000;
+    for (const item of pool) {
+      const interestScore = scoreArticleLocal(item);
+      item.interestScore = interestScore;
+      item.reaction = state.preferences.reactions?.[item.id] || null;
+      const ageHours = Math.max(0.05, (now - (item.publishedAt || now)) / 3600);
+      const recencyDecay = 1 / (1 + Math.log1p(ageHours));
+      item.majorScore =
+        (item.clusterSources || 1) * 3.2 +
+        (item.isBreaking ? 1.5 : 0) +
+        (item.sourceWeight || 1.0) * 1.4 +
+        (item.image ? 0.8 : 0) +
+        recencyDecay * 4.5 +
+        interestScore * 0.65;
+    }
+
+    if (state.mode === "live") {
+      // Strictly newest-first real-time stream (gently demoting strongly disliked topics)
+      pool.sort((a, b) => {
+        const aDem = a.interestScore <= -5.0 ? 0 : 1;
+        const bDem = b.interestScore <= -5.0 ? 0 : 1;
+        if (aDem !== bDem) return bDem - aDem;
+        return (b.publishedAt || 0) - (a.publishedAt || 0);
+      });
+    } else {
+      // Major headlines ranked by importance + interest boost
+      pool.sort((a, b) => b.majorScore - a.majorScore);
+      if (state.category === "all") {
+        const kr = pool.filter((x) => x.lang === "ko");
+        const en = pool.filter((x) => x.lang === "en");
+        const mixed = [];
+        let i = 0;
+        let j = 0;
+        while (i < kr.length || j < en.length) {
+          if (i < kr.length) mixed.push(kr[i++]);
+          if (j < en.length) mixed.push(en[j++]);
+        }
+        pool = mixed;
+      }
+    }
+
+    state.items = pool;
+    state.collapsedCount = collapsed;
+    updateDedupChip();
+    renderFeed(true);
+  }
+
+  function applyLocalDelta(keywords, category, source, topicKey, sign, wasDislike) {
+    const kwStep = wasDislike ? 2.5 : 2.0;
+    const catStep = wasDislike ? 0.7 : 0.8;
+    const srcStep = wasDislike ? 0.6 : 0.5;
+    const prefs = state.preferences;
+
+    for (const kw of (keywords || []).slice(0, 6)) {
+      if (!kw) continue;
+      const val = Math.round(((prefs.keywords[kw] || 0) + sign * kwStep) * 100) / 100;
+      if (Math.abs(val) < 0.05) {
+        delete prefs.keywords[kw];
+      } else {
+        prefs.keywords[kw] = Math.max(-15, Math.min(15, val));
+      }
+    }
+
+    if (category) {
+      const val = Math.round(((prefs.categories[category] || 0) + sign * catStep) * 100) / 100;
+      if (Math.abs(val) < 0.05) delete prefs.categories[category];
+      else prefs.categories[category] = Math.max(-10, Math.min(10, val));
+    }
+
+    if (source) {
+      const val = Math.round(((prefs.sources[source] || 0) + sign * srcStep) * 100) / 100;
+      if (Math.abs(val) < 0.05) delete prefs.sources[source];
+      else prefs.sources[source] = Math.max(-10, Math.min(10, val));
+    }
+
+    if (topicKey) {
+      if (sign < 0 && wasDislike) {
+        prefs.dislikedTopics[topicKey] = Math.floor(Date.now() / 1000);
+      } else if (sign > 0 && wasDislike) {
+        delete prefs.dislikedTopics[topicKey];
+      }
+    }
+  }
+
+  function renderSlideCard(item, index) {
+    const slide = document.createElement("article");
+    slide.className = "news-slide";
+    slide.dataset.index = String(index);
+    slide.dataset.id = item.id;
+    slide.style.setProperty("--card-accent-soft", `${item.accent || "#e12d39"}33`);
+
+    const media = document.createElement("div");
+    media.className = "slide-media";
+
+    const buildFallback = () => {
+      media.innerHTML = `
+        <div class="slide-fallback">
+          <div class="fallback-monogram">${escapeHtml(getMonogram(item.source))}</div>
+        </div>
+      `;
+    };
+
+    if (item.image) {
+      const img = document.createElement("img");
+      img.className = "slide-img";
+      img.src = item.image;
+      img.alt = "";
+      img.loading = index <= 2 ? "eager" : "lazy";
+      img.decoding = "async";
+      img.referrerPolicy = "no-referrer";
+      img.onerror = buildFallback;
+      media.appendChild(img);
+    } else {
+      buildFallback();
+    }
+
+    const scrim = document.createElement("div");
+    scrim.className = "slide-scrim";
+
+    const showOrig = state.showOriginalIds.has(item.id);
+    const headlineText = showOrig ? item.originalTitle : item.title;
+    const summaryText = showOrig ? item.originalSummary : item.summary;
+    const isEnglishDisplayed = showOrig && item.lang === "en";
+    const isFresh = state.newlyAddedIds.has(item.id);
+    const isInterestMatch = (item.interestScore || 0) >= 2.0;
+    const relatedCount = Array.isArray(item.relatedStories) ? item.relatedStories.length : 0;
+    const keywords = Array.isArray(item.keywords) ? item.keywords.slice(0, 3) : [];
+
+    const content = document.createElement("div");
+    content.className = "slide-content";
+    content.innerHTML = `
+      <div class="meta-line">
+        ${isFresh ? '<span class="new-live-tag">NEW</span>' : ""}
+        ${item.isBreaking ? '<span class="breaking-tag">속보</span>' : ""}
+        ${isInterestMatch ? '<span class="interest-match-tag">관심 주제</span>' : ""}
+        <span class="source-name">${escapeHtml(item.source)}</span>
+        <span class="meta-dot">·</span>
+        <span class="time-ago">${escapeHtml(formatRelativeTime(item.publishedAt))}</span>
+        ${
+          item.translated
+            ? `<span class="translated-tag">${showOrig ? "영문 원문" : "자동번역"}</span>`
+            : ""
+        }
+      </div>
+      <h2 class="story-headline ${isEnglishDisplayed ? "is-english" : ""}">${escapeHtml(headlineText)}</h2>
+      ${
+        summaryText
+          ? `<p class="story-summary ${isEnglishDisplayed ? "is-english" : ""}">${escapeHtml(summaryText)}</p>`
+          : ""
+      }
+      ${
+        keywords.length
+          ? `<div class="keyword-row">${keywords
+              .map((k) => `<span class="kw-pill">#${escapeHtml(k)}</span>`)
+              .join("")}</div>`
+          : ""
+      }
+      <div class="story-footer">
+        <a class="read-link" href="${escapeHtml(item.link)}" target="_blank" rel="noopener noreferrer">
+          <span>원문 기사 보기</span>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="7" y1="17" x2="17" y2="7" />
+            <polyline points="7 7 17 7 17 17" />
+          </svg>
+        </a>
+        ${
+          relatedCount > 0
+            ? `<button class="cluster-btn" type="button" data-cluster-index="${index}">같은 주제 +${relatedCount}건</button>`
+            : ""
+        }
+      </div>
+    `;
+
+    const linkEl = content.querySelector(".read-link");
+    linkEl.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      if (state.autoplay) setAutoplay(false, true);
+    });
+
+    const clusterBtn = content.querySelector(".cluster-btn");
+    if (clusterBtn) {
+      clusterBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        openRelatedDrawer(item);
+      });
+    }
+
+    slide.appendChild(media);
+    slide.appendChild(scrim);
+    slide.appendChild(content);
+    return slide;
+  }
+
+  function renderFeed(resetScroll = true) {
+    if (slideObserver) slideObserver.disconnect();
+    dom.feed.innerHTML = "";
+
+    if (!state.items.length) {
+      dom.feed.innerHTML = `
+        <div class="loading-slide">
+          <p class="loading-title">표시할 뉴스가 없습니다</p>
+          <p class="loading-sub">오른쪽 상단 새로고침 버튼을 눌러 다시 불러와 보세요.</p>
+        </div>
+      `;
+      dom.slideCounter.textContent = "0 / 0";
+      syncRailForActiveSlide();
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    state.items.forEach((item, idx) => {
+      frag.appendChild(renderSlideCard(item, idx));
+    });
+    dom.feed.appendChild(frag);
+
+    if (resetScroll) {
+      state.activeIndex = 0;
+      state.elapsedMs = 0;
+      dom.feed.scrollTo({ top: 0, behavior: "instant" });
+    }
+
+    slideObserver = new IntersectionObserver(
+      (entries) => {
+        let best = null;
+        for (const entry of entries) {
+          if (entry.isIntersecting && (!best || entry.intersectionRatio > best.intersectionRatio)) {
+            best = entry;
+          }
+        }
+        if (best && best.intersectionRatio >= 0.55) {
+          const idx = Number(best.target.dataset.index);
+          if (!Number.isNaN(idx) && idx !== state.activeIndex) {
+            onActiveIndexChanged(idx);
+          }
+        }
+      },
+      { root: dom.feed, threshold: [0.55, 0.75] }
+    );
+
+    dom.feed.querySelectorAll(".news-slide").forEach((el) => slideObserver.observe(el));
+    onActiveIndexChanged(Math.min(state.activeIndex, state.items.length - 1));
+  }
+
+  function onActiveIndexChanged(index) {
+    state.activeIndex = index;
+    state.elapsedMs = 0;
+
+    const slides = dom.feed.querySelectorAll(".news-slide");
+    slides.forEach((el, idx) => {
+      const active = idx === index;
+      el.classList.toggle("is-active", active);
+      el.classList.toggle("is-paused", !isEffectivelyRunning());
+    });
+
+    const item = state.items[index];
+    if (item && item.image) {
+      dom.ambientBg.style.backgroundImage = `url("${item.image.replace(/"/g, '\\"')}")`;
+    } else {
+      dom.ambientBg.style.backgroundImage = "none";
+    }
+
+    const total = state.items.length;
+    dom.slideCounter.textContent = `${String(index + 1).padStart(2, "0")} / ${String(total).padStart(2, "0")}`;
+    syncRailForActiveSlide();
+    updateProgressVisuals();
+  }
+
+  function syncRailForActiveSlide() {
+    const item = state.items[state.activeIndex];
+    dom.intervalValue.textContent = `${state.intervalSec}s`;
+
+    if (state.autoplay) {
+      dom.autoplayIcon.innerHTML = `
+        <svg viewBox="0 0 24 24" fill="currentColor">
+          <rect x="6" y="5" width="4" height="14" rx="1" />
+          <rect x="14" y="5" width="4" height="14" rx="1" />
+        </svg>
+      `;
+    } else {
+      dom.autoplayIcon.innerHTML = `
+        <svg viewBox="0 0 24 24" fill="currentColor">
+          <polygon points="7 5 19 12 7 19 7 5" />
+        </svg>
+      `;
+    }
+
+    if (!item) {
+      dom.btnTranslate.classList.add("hidden");
+      dom.btnSave.classList.remove("is-saved");
+      dom.btnLike.classList.remove("is-liked");
+      dom.btnDislike.classList.remove("is-disliked");
+      return;
+    }
+
+    const reaction = state.preferences.reactions?.[item.id] || item.reaction || null;
+    dom.btnLike.classList.toggle("is-liked", reaction === "like");
+    dom.likeLabel.textContent = reaction === "like" ? "관심+" : "좋아요";
+
+    dom.btnDislike.classList.toggle("is-disliked", reaction === "dislike");
+    dom.dislikeLabel.textContent = reaction === "dislike" ? "덜봄" : "덜보기";
+
+    if (item.translated) {
+      dom.btnTranslate.classList.remove("hidden");
+      const showOrig = state.showOriginalIds.has(item.id);
+      dom.btnTranslate.classList.toggle("is-active", showOrig);
+      dom.translateCode.textContent = showOrig ? "KR" : "EN";
+      dom.translateLabel.textContent = showOrig ? "번역" : "원문";
+    } else {
+      dom.btnTranslate.classList.add("hidden");
+    }
+
+    const saved = state.bookmarks.some((b) => b.id === item.id);
+    dom.btnSave.classList.toggle("is-saved", saved);
+    dom.saveLabel.textContent = saved ? "저장됨" : "저장";
+  }
+
+  function updateProgressVisuals() {
+    const totalMs = state.intervalSec * 1000;
+    const ratio = state.autoplay ? Math.min(1, state.elapsedMs / totalMs) : 0;
+    dom.progressFill.style.width = `${(ratio * 100).toFixed(2)}%`;
+
+    const offset = RING_CIRCUMFERENCE * (1 - ratio);
+    dom.ringProgress.style.strokeDashoffset = `${offset.toFixed(2)}`;
+
+    if (!state.autoplay) {
+      dom.autoplayLabel.textContent = "정지";
+    } else if (state.holdPaused) {
+      dom.autoplayLabel.textContent = "잠깐멈춤";
+    } else {
+      const remain = Math.max(1, Math.ceil((totalMs - state.elapsedMs) / 1000));
+      dom.autoplayLabel.textContent = `${remain}초`;
+    }
+  }
+
+  function goToIndex(nextIdx) {
+    if (!state.items.length) return;
+    const wrapped = ((nextIdx % state.items.length) + state.items.length) % state.items.length;
+    const targetSlide = dom.feed.querySelector(`.news-slide[data-index="${wrapped}"]`);
+    if (targetSlide) {
+      targetSlide.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+    onActiveIndexChanged(wrapped);
+  }
+
+  function setAutoplay(enabled, silent = false) {
+    state.autoplay = enabled;
+    try {
+      localStorage.setItem(STORAGE_KEYS.autoplay, String(enabled));
+    } catch {
+      // ignore
+    }
+    if (!enabled) state.elapsedMs = 0;
+    const activeSlide = dom.feed.querySelector(".news-slide.is-active");
+    if (activeSlide) activeSlide.classList.toggle("is-paused", !isEffectivelyRunning());
+    syncRailForActiveSlide();
+    updateProgressVisuals();
+    if (!silent) {
+      showToast(enabled ? `자동넘기기 켜짐 (${state.intervalSec}초)` : "자동넘기기 일시정지");
+    }
+  }
+
+  function cycleInterval() {
+    const currIdx = INTERVAL_PRESETS.indexOf(state.intervalSec);
+    const nextSec = INTERVAL_PRESETS[(currIdx + 1) % INTERVAL_PRESETS.length];
+    state.intervalSec = nextSec;
+    state.elapsedMs = 0;
+    try {
+      localStorage.setItem(STORAGE_KEYS.interval, String(nextSec));
+    } catch {
+      // ignore
+    }
+    if (!state.autoplay) setAutoplay(true, true);
+    syncRailForActiveSlide();
+    updateProgressVisuals();
+    showToast(`자동넘기기 간격: ${nextSec}초`);
+  }
+
+  function sendReaction(targetReaction) {
+    const item = state.items[state.activeIndex];
+    if (!item) return;
+
+    const prev = state.preferences.reactions?.[item.id] || null;
+    const nextReaction = prev === targetReaction ? "none" : targetReaction;
+
+    // 1. Apply immediately locally & persist to localStorage (zero lag, works offline/in preview)
+    if (prev === "like") {
+      applyLocalDelta(item.keywords, item.category, item.source, item.topicKey, -1, false);
+    } else if (prev === "dislike") {
+      applyLocalDelta(item.keywords, item.category, item.source, item.topicKey, +1, true);
+    }
+
+    if (nextReaction === "like") {
+      state.preferences.reactions[item.id] = "like";
+      applyLocalDelta(item.keywords, item.category, item.source, item.topicKey, +1, false);
+    } else if (nextReaction === "dislike") {
+      state.preferences.reactions[item.id] = "dislike";
+      applyLocalDelta(item.keywords, item.category, item.source, item.topicKey, -1, true);
+    } else {
+      delete state.preferences.reactions[item.id];
+    }
+
+    state.preferences.updatedAt = Math.floor(Date.now() / 1000);
+    item.reaction = nextReaction === "none" ? null : nextReaction;
+    persistPreferences();
+    syncRailForActiveSlide();
+
+    if (nextReaction === "like") {
+      const kwPreview = (item.keywords || []).slice(0, 2).map((k) => `#${k}`).join(" ");
+      showToast(kwPreview ? `관심사에 반영됨 (${kwPreview})` : "좋아요 · 관심사에 반영됨");
+    } else if (nextReaction === "dislike") {
+      showToast("유사 주제 노출을 줄입니다 · 다음 속보로 이동");
+      setTimeout(() => {
+        goToIndex(state.activeIndex + 1);
+      }, 320);
+    } else {
+      showToast("관심사 표시를 취소했습니다");
+    }
+
+    // 2. Best-effort background sync to local server (.cache/preferences.json)
+    fetch("/api/reaction", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        articleId: item.id,
+        reaction: nextReaction,
+        keywords: item.keywords || [],
+        category: item.category || "",
+        source: item.source || "",
+        topicKey: item.topicKey || "",
+      }),
+    }).catch(() => {});
+  }
+
+  function toggleCurrentTranslation() {
+    const item = state.items[state.activeIndex];
+    if (!item || !item.translated) return;
+    if (state.showOriginalIds.has(item.id)) {
+      state.showOriginalIds.delete(item.id);
+    } else {
+      state.showOriginalIds.add(item.id);
+    }
+    const oldSlide = dom.feed.querySelector(`.news-slide[data-index="${state.activeIndex}"]`);
+    if (oldSlide) {
+      const replacement = renderSlideCard(item, state.activeIndex);
+      replacement.classList.add("is-active");
+      if (!isEffectivelyRunning()) replacement.classList.add("is-paused");
+      oldSlide.replaceWith(replacement);
+      if (slideObserver) slideObserver.observe(replacement);
+    }
+    syncRailForActiveSlide();
+    showToast(state.showOriginalIds.has(item.id) ? "영문 원문으로 표시" : "한국어 번역으로 표시");
+  }
+
+  function toggleCurrentBookmark() {
+    const item = state.items[state.activeIndex];
+    if (!item) return;
+    const idx = state.bookmarks.findIndex((b) => b.id === item.id);
+    if (idx >= 0) {
+      state.bookmarks.splice(idx, 1);
+      showToast("저장에서 제거했습니다");
+    } else {
+      state.bookmarks.unshift({
+        id: item.id,
+        title: item.title,
+        source: item.source,
+        link: item.link,
+        savedAt: Date.now(),
+      });
+      showToast("저장함에 추가했습니다");
+    }
+    persistBookmarks();
+    syncRailForActiveSlide();
+  }
+
+  function openDrawer(name) {
+    closeAllDrawers();
+    state.openDrawer = name;
+    if (name === "bookmarks") {
+      renderBookmarksDrawer();
+      dom.bookmarksDrawer.classList.remove("hidden");
+    } else if (name === "interests") {
+      renderInterestsDrawer();
+      dom.interestsDrawer.classList.remove("hidden");
+    } else if (name === "related") {
+      dom.relatedDrawer.classList.remove("hidden");
+    }
+    const activeSlide = dom.feed.querySelector(".news-slide.is-active");
+    if (activeSlide) activeSlide.classList.add("is-paused");
+  }
+
+  function closeAllDrawers() {
+    state.openDrawer = null;
+    dom.bookmarksDrawer.classList.add("hidden");
+    dom.interestsDrawer.classList.add("hidden");
+    dom.relatedDrawer.classList.add("hidden");
+    const activeSlide = dom.feed.querySelector(".news-slide.is-active");
+    if (activeSlide) activeSlide.classList.toggle("is-paused", !isEffectivelyRunning());
+  }
+
+  function openRelatedDrawer(item) {
+    const related = Array.isArray(item.relatedStories) ? item.relatedStories : [];
+    if (!related.length) return;
+    dom.relatedList.innerHTML = related
+      .map(
+        (r) => `
+        <div class="bookmark-item">
+          <a href="${escapeHtml(r.link)}" target="_blank" rel="noopener noreferrer">
+            <span class="bm-source">${escapeHtml(r.source)} · ${escapeHtml(formatRelativeTime(r.publishedAt))}</span>
+            <span class="bm-title">${escapeHtml(r.title)}</span>
+          </a>
+        </div>
+      `
+      )
+      .join("");
+    openDrawer("related");
+  }
+
+  function renderBookmarksDrawer() {
+    if (!state.bookmarks.length) {
+      dom.bookmarksList.innerHTML = `
+        <div class="empty-bookmarks">
+          아직 저장한 속보가 없습니다.<br />
+          오른쪽 저장 버튼을 눌러 관심 기사를 모아보세요.
+        </div>
+      `;
+      return;
+    }
+
+    dom.bookmarksList.innerHTML = state.bookmarks
+      .map(
+        (b) => `
+        <div class="bookmark-item">
+          <a href="${escapeHtml(b.link)}" target="_blank" rel="noopener noreferrer">
+            <span class="bm-source">${escapeHtml(b.source)}</span>
+            <span class="bm-title">${escapeHtml(b.title)}</span>
+          </a>
+          <button class="bm-remove" type="button" data-remove-id="${escapeHtml(b.id)}">삭제</button>
+        </div>
+      `
+      )
+      .join("");
+
+    dom.bookmarksList.querySelectorAll(".bm-remove").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const id = btn.dataset.removeId;
+        state.bookmarks = state.bookmarks.filter((b) => b.id !== id);
+        persistBookmarks();
+        renderBookmarksDrawer();
+        syncRailForActiveSlide();
+      });
+    });
+  }
+
+  function renderInterestsDrawer() {
+    const reactions = Object.values(state.preferences.reactions || {});
+    const likes = reactions.filter((r) => r === "like").length;
+    const dislikes = reactions.filter((r) => r === "dislike").length;
+    dom.interestStats.textContent = `좋아요 ${likes}건 · 덜보기 ${dislikes}건 반영 중`;
+
+    const kwEntries = Object.entries(state.preferences.keywords || {});
+    const positive = kwEntries.filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]).slice(0, 18);
+    const negative = kwEntries.filter(([, v]) => v < 0).sort((a, b) => a[1] - b[1]).slice(0, 18);
+
+    if (!positive.length && !negative.length) {
+      dom.interestsBody.innerHTML = `
+        <div class="empty-bookmarks">
+          아직 기록된 관심사가 없습니다.<br />
+          속보를 보면서 오른쪽 <strong>좋아요 / 덜보기</strong>를 누르면<br />
+          자동으로 관심 키워드를 학습해 피드에 반영합니다.
+        </div>
+      `;
+      return;
+    }
+
+    let htmlStr = "";
+    if (positive.length) {
+      htmlStr += `
+        <div class="interest-section">
+          <div class="interest-section-title">선호 키워드 (주요뉴스 우선 노출)</div>
+          <div class="interest-chips">
+            ${positive
+              .map(
+                ([kw, score]) => `
+                <span class="interest-chip positive">
+                  <span>#${escapeHtml(kw)}</span>
+                  <span class="chip-score">+${score.toFixed(1)}</span>
+                  <button class="chip-del" type="button" data-del-kw="${escapeHtml(kw)}" aria-label="${escapeHtml(kw)} 삭제">×</button>
+                </span>
+              `
+              )
+              .join("")}
+          </div>
+        </div>
+      `;
+    }
+
+    if (negative.length) {
+      htmlStr += `
+        <div class="interest-section">
+          <div class="interest-section-title">덜 보고 싶은 키워드 (노출 감소)</div>
+          <div class="interest-chips">
+            ${negative
+              .map(
+                ([kw, score]) => `
+                <span class="interest-chip negative">
+                  <span>#${escapeHtml(kw)}</span>
+                  <span class="chip-score">${score.toFixed(1)}</span>
+                  <button class="chip-del" type="button" data-del-kw="${escapeHtml(kw)}" aria-label="${escapeHtml(kw)} 삭제">×</button>
+                </span>
+              `
+              )
+              .join("")}
+          </div>
+        </div>
+      `;
+    }
+
+    dom.interestsBody.innerHTML = htmlStr;
+    dom.interestsBody.querySelectorAll(".chip-del").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const kw = btn.dataset.delKw;
+        delete state.preferences.keywords[kw];
+        persistPreferences();
+        renderInterestsDrawer();
+        showToast(`#${kw} 키워드를 제거했습니다`);
+        fetch("/api/preferences/remove-keyword", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ keyword: kw }),
+        }).catch(() => {});
+      });
+    });
+  }
+
+  function resetInterests() {
+    state.preferences = emptyPreferences();
+    persistPreferences();
+    renderInterestsDrawer();
+    if (state.rawItems.length) {
+      computeViewFromRaw();
+    }
+    showToast("관심사 기록을 초기화했습니다");
+    fetch("/api/preferences/reset", { method: "POST" }).catch(() => {});
+  }
+
+  function buildApiUrl(basePath, includeRaw = true) {
+    const params = new URLSearchParams({
+      mode: state.mode,
+      category: state.category,
+      dedup: state.reduceDuplicates ? "1" : "0",
+    });
+    if (includeRaw) params.set("raw", "1");
+    return `${basePath}?${params.toString()}`;
+  }
+
+  async function fetchServerPreferences() {
+    try {
+      const res = await fetch("/api/preferences");
+      if (!res.ok) return;
+      const serverPrefs = await res.json();
+      if ((serverPrefs.updatedAt || 0) > (state.preferences.updatedAt || 0)) {
+        state.preferences = { ...emptyPreferences(), ...serverPrefs };
+        persistPreferences();
+      }
+    } catch {
+      // keep localStorage preferences
+    }
+  }
+
+  async function fetchNews(forceRefresh = false, markIncomingNew = false) {
+    dom.btnRefresh.classList.add("spinning");
+    try {
+      const url = buildApiUrl(forceRefresh ? "/api/refresh" : "/api/news", true);
+      const res = await fetch(url, { method: forceRefresh ? "POST" : "GET" });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      const raw = Array.isArray(data.rawItems) ? data.rawItems : Array.isArray(data.items) ? data.items : [];
+
+      if (markIncomingNew && state.knownIds.size > 0) {
+        state.newlyAddedIds.clear();
+        raw.forEach((it) => {
+          if (!state.knownIds.has(it.id)) state.newlyAddedIds.add(it.id);
+        });
+      } else {
+        state.newlyAddedIds.clear();
+      }
+      raw.forEach((it) => state.knownIds.add(it.id));
+
+      state.rawItems = raw;
+      state.updatedAt = data.updatedAt || Math.floor(Date.now() / 1000);
+      state.pendingNewCount = 0;
+      dom.newBanner.classList.add("hidden");
+      computeViewFromRaw();
+
+      if (forceRefresh) {
+        const modeText = state.mode === "live" ? "실시간 속보" : "주요뉴스";
+        showToast(`${modeText} ${state.items.length}건 갱신 완료`);
+      }
+    } catch (err) {
+      if (state.rawItems.length) {
+        computeViewFromRaw();
+        if (forceRefresh) showToast("최신 캐시 기준으로 정렬했습니다");
+      } else {
+        console.error(err);
+        showToast("뉴스를 불러오지 못했습니다. 다시 시도해 주세요.");
+      }
+    } finally {
+      dom.btnRefresh.classList.remove("spinning");
+    }
+  }
+
+  async function pollLiveStream() {
+    try {
+      const res = await fetch(buildApiUrl("/api/news", true));
+      if (!res.ok) return;
+      const data = await res.json();
+      const raw = Array.isArray(data.rawItems) ? data.rawItems : [];
+      if (!raw.length) return;
+
+      const fresh = raw.filter((it) => !state.knownIds.has(it.id));
+      if (!fresh.length) return;
+
+      if (state.mode === "live" && state.activeIndex === 0 && !state.openDrawer) {
+        fresh.forEach((it) => {
+          state.knownIds.add(it.id);
+          state.newlyAddedIds.add(it.id);
+        });
+        state.rawItems = raw;
+        computeViewFromRaw();
+        showToast(`실시간 새 속보 +${fresh.length}건 추가됨`);
+      } else {
+        state.pendingNewCount = fresh.length;
+        dom.newBanner.textContent = `실시간 새 속보 +${fresh.length}건 도착 · 보기`;
+        dom.newBanner.classList.remove("hidden");
+      }
+    } catch {
+      // silent background check
+    }
+  }
+
+  function switchMode(nextMode) {
+    if (nextMode === state.mode) return;
+    state.mode = nextMode;
+    dom.tabMajor.classList.toggle("active", nextMode === "major");
+    dom.tabMajor.setAttribute("aria-selected", String(nextMode === "major"));
+    dom.tabLive.classList.toggle("active", nextMode === "live");
+    dom.tabLive.setAttribute("aria-selected", String(nextMode === "live"));
+    if (state.rawItems.length) {
+      computeViewFromRaw();
+    } else {
+      fetchNews(false);
+    }
+    showToast(nextMode === "live" ? "실시간 최신 속보 피드" : "핵심 주요뉴스 피드");
+  }
+
+  function toggleDedup() {
+    state.reduceDuplicates = !state.reduceDuplicates;
+    try {
+      localStorage.setItem(STORAGE_KEYS.dedup, String(state.reduceDuplicates));
+    } catch {
+      // ignore
+    }
+    if (state.rawItems.length) {
+      computeViewFromRaw();
+    } else {
+      fetchNews(false);
+    }
+    showToast(
+      state.reduceDuplicates
+        ? `동일 주제 중복 노출을 줄입니다 (-${state.collapsedCount}건)`
+        : "모든 기사를 중복 제한 없이 표시합니다"
+    );
+  }
+
+  function tick(now) {
+    if (!state.lastFrameTime) state.lastFrameTime = now;
+    const delta = Math.min(200, now - state.lastFrameTime);
+    state.lastFrameTime = now;
+
+    if (isEffectivelyRunning()) {
+      state.elapsedMs += delta;
+      const totalMs = state.intervalSec * 1000;
+      if (state.elapsedMs >= totalMs) {
+        state.elapsedMs = 0;
+        goToIndex(state.activeIndex + 1);
+      } else {
+        updateProgressVisuals();
+      }
+    }
+    requestAnimationFrame(tick);
+  }
+
+  function bindFeedGestures() {
+    dom.feed.addEventListener("pointerdown", (e) => {
+      if (e.target.closest("a, button")) return;
+      pointerStart = { x: e.clientX, y: e.clientY, time: Date.now() };
+      clearTimeout(holdTimer);
+      holdTimer = setTimeout(() => {
+        state.holdPaused = true;
+        dom.pauseIndicator.classList.remove("hidden");
+        const activeSlide = dom.feed.querySelector(".news-slide.is-active");
+        if (activeSlide) activeSlide.classList.add("is-paused");
+        updateProgressVisuals();
+      }, 180);
+    });
+
+    const releaseHold = (e) => {
+      clearTimeout(holdTimer);
+      if (state.holdPaused) {
+        state.holdPaused = false;
+        dom.pauseIndicator.classList.add("hidden");
+        const activeSlide = dom.feed.querySelector(".news-slide.is-active");
+        if (activeSlide) activeSlide.classList.toggle("is-paused", !isEffectivelyRunning());
+        updateProgressVisuals();
+        pointerStart = null;
+        return;
+      }
+      if (pointerStart && e && !e.target.closest("a, button")) {
+        const dx = Math.abs(e.clientX - pointerStart.x);
+        const dy = Math.abs(e.clientY - pointerStart.y);
+        const dt = Date.now() - pointerStart.time;
+        if (dx < 10 && dy < 10 && dt < 220) {
+          setAutoplay(!state.autoplay);
+        }
+      }
+      pointerStart = null;
+    };
+
+    dom.feed.addEventListener("pointerup", releaseHold);
+    dom.feed.addEventListener("pointercancel", () => releaseHold(null));
+    dom.feed.addEventListener("pointermove", (e) => {
+      if (!pointerStart) return;
+      if (Math.abs(e.clientY - pointerStart.y) > 12) clearTimeout(holdTimer);
+    });
+
+    dom.feed.addEventListener(
+      "wheel",
+      (e) => {
+        if (Math.abs(e.deltaY) < 18) return;
+        e.preventDefault();
+        if (wheelLocked) return;
+        wheelLocked = true;
+        goToIndex(state.activeIndex + (e.deltaY > 0 ? 1 : -1));
+        setTimeout(() => {
+          wheelLocked = false;
+        }, 380);
+      },
+      { passive: false }
+    );
+  }
+
+  function bindEvents() {
+    dom.tabMajor.addEventListener("click", () => switchMode("major"));
+    dom.tabLive.addEventListener("click", () => switchMode("live"));
+    dom.btnDedup.addEventListener("click", toggleDedup);
+
+    dom.categoryStrip.querySelectorAll(".cat-chip[data-category]").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        const cat = chip.dataset.category;
+        if (cat === state.category) return;
+        state.category = cat;
+        dom.categoryStrip
+          .querySelectorAll(".cat-chip[data-category]")
+          .forEach((c) => c.classList.remove("active"));
+        chip.classList.add("active");
+        if (state.rawItems.length) computeViewFromRaw();
+        else fetchNews(false);
+      });
+    });
+
+    dom.btnRefresh.addEventListener("click", () => fetchNews(true, true));
+    dom.newBanner.addEventListener("click", () => fetchNews(false, true));
+    dom.btnAutoplay.addEventListener("click", () => setAutoplay(!state.autoplay));
+    dom.btnInterval.addEventListener("click", cycleInterval);
+    dom.btnLike.addEventListener("click", () => sendReaction("like"));
+    dom.btnDislike.addEventListener("click", () => sendReaction("dislike"));
+    dom.btnTranslate.addEventListener("click", toggleCurrentTranslation);
+    dom.btnSave.addEventListener("click", toggleCurrentBookmark);
+
+    dom.btnBookmarks.addEventListener("click", () => openDrawer("bookmarks"));
+    dom.btnInterests.addEventListener("click", () => openDrawer("interests"));
+    dom.btnResetInterests.addEventListener("click", resetInterests);
+    document.querySelectorAll("[data-close-drawer]").forEach((el) => {
+      el.addEventListener("click", closeAllDrawers);
+    });
+
+    dom.btnPrev.addEventListener("click", () => goToIndex(state.activeIndex - 1));
+    dom.btnNext.addEventListener("click", () => goToIndex(state.activeIndex + 1));
+
+    window.addEventListener("keydown", (e) => {
+      if (state.openDrawer) {
+        if (e.key === "Escape") closeAllDrawers();
+        return;
+      }
+      if (e.key === "ArrowDown" || e.key === "j") {
+        e.preventDefault();
+        goToIndex(state.activeIndex + 1);
+      } else if (e.key === "ArrowUp" || e.key === "k") {
+        e.preventDefault();
+        goToIndex(state.activeIndex - 1);
+      } else if (e.key === " ") {
+        e.preventDefault();
+        setAutoplay(!state.autoplay);
+      } else if (e.key === "l" || e.key === "L") {
+        sendReaction("like");
+      } else if (e.key === "d" || e.key === "D") {
+        sendReaction("dislike");
+      } else if (e.key === "t" || e.key === "T") {
+        toggleCurrentTranslation();
+      } else if (e.key === "s" || e.key === "S") {
+        toggleCurrentBookmark();
+      }
+    });
+
+    document.addEventListener("visibilitychange", () => {
+      state.tabHidden = document.hidden;
+    });
+
+    bindFeedGestures();
+  }
+
+  async function init() {
+    updateBadges();
+    updateDedupChip();
+    bindEvents();
+    await fetchServerPreferences();
+    await fetchNews(false);
+    setInterval(pollLiveStream, LIVE_POLL_MS);
+    requestAnimationFrame(tick);
+  }
+
+  init();
+})();
