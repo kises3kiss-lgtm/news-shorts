@@ -3,7 +3,8 @@
 build/
 **/build/
 local.properties
-*.apk
+app/build/
+android/NewsShorts-*.apk
 *.aab
 *.keystore
 *.jks
