@@ -5,6 +5,25 @@
   const RING_CIRCUMFERENCE = 119.38;
   const LIVE_POLL_MS = 45_000;
 
+  const NEWS_CATEGORIES = [
+    { id: "all", label: "전체" },
+    { id: "society", label: "사회" },
+    { id: "politics", label: "정치" },
+    { id: "economy", label: "경제" },
+    { id: "tech", label: "테크" },
+    { id: "science", label: "과학" },
+    { id: "global", label: "국제" },
+    { id: "culture", label: "문화·스포츠" },
+  ];
+
+  const COMMUNITY_CATEGORIES = [
+    { id: "all", label: "전체" },
+    { id: "arca", label: "아카라이브" },
+    { id: "reddit", label: "레딧" },
+    { id: "tech_comm", label: "해커뉴스·긱뉴스" },
+    { id: "kr_comm", label: "개드립·클리앙" },
+  ];
+
   const STORAGE_KEYS = {
     interval: "newsshorts_interval_sec",
     autoplay: "newsshorts_autoplay",
@@ -66,15 +85,16 @@
   }
 
   const state = {
-    mode: "major", // "major" (주요뉴스) | "live" (실시간)
-    category: "all",
+    mode: "major", // "major" | "live" | "community"
+    newsCategory: "all",
+    commCategory: "all",
     reduceDuplicates: loadBool(STORAGE_KEYS.dedup, true),
     collapsedCount: 0,
-    rawItems: [],
+    rawNews: [],
+    rawCommunity: [],
     items: [],
     knownIds: new Set(),
     newlyAddedIds: new Set(),
-    pendingNewCount: 0,
     activeIndex: 0,
     updatedAt: 0,
     autoplay: loadBool(STORAGE_KEYS.autoplay, true),
@@ -96,10 +116,9 @@
     progressFill: document.getElementById("progress-fill"),
     tabMajor: document.getElementById("tab-major"),
     tabLive: document.getElementById("tab-live"),
+    tabCommunity: document.getElementById("tab-community"),
     slideCounter: document.getElementById("slide-counter"),
     categoryStrip: document.getElementById("category-strip"),
-    btnDedup: document.getElementById("btn-dedup"),
-    dedupLabel: document.getElementById("dedup-label"),
     newBanner: document.getElementById("new-stories-banner"),
     btnRefresh: document.getElementById("btn-refresh"),
     btnInterests: document.getElementById("btn-interests"),
@@ -139,6 +158,15 @@
   let holdTimer = null;
   let pointerStart = null;
   let wheelLocked = false;
+
+  function activeCategory() {
+    return state.mode === "community" ? state.commCategory : state.newsCategory;
+  }
+
+  function setActiveCategory(cat) {
+    if (state.mode === "community") state.commCategory = cat;
+    else state.newsCategory = cat;
+  }
 
   function persistBookmarks() {
     try {
@@ -180,12 +208,24 @@
     const clean = (source || "NEWS").trim();
     if (clean.includes("연합뉴스")) return "YNA";
     if (clean.includes("SBS")) return "SBS";
+    if (clean.includes("한겨레")) return "HANI";
+    if (clean.includes("매일경제")) return "MK";
+    if (clean.includes("전자신문")) return "ET";
     if (clean.includes("NYT")) return "NYT";
     if (clean.includes("BBC")) return "BBC";
     if (clean.includes("Guardian")) return "GDN";
     if (clean.includes("France 24")) return "F24";
     if (clean.includes("CNBC")) return "CNBC";
     if (clean.includes("Al Jazeera")) return "AJ";
+    if (clean.includes("Verge")) return "VRG";
+    if (clean.includes("Ars")) return "ARS";
+    if (clean.includes("ScienceDaily")) return "SCI";
+    if (clean.includes("아카라이브")) return "ARCA";
+    if (clean.includes("개드립")) return "DOG";
+    if (clean.includes("클리앙")) return "CLIEN";
+    if (clean.includes("GeekNews")) return "GEEK";
+    if (clean.includes("Hacker News")) return "HN";
+    if (clean.includes("Reddit")) return "r/";
     if (/^[A-Za-z0-9\s]+$/.test(clean)) {
       const words = clean.split(/\s+/);
       return words.length >= 2
@@ -224,51 +264,63 @@
     dom.interestBadge.classList.toggle("hidden", reactCount === 0);
   }
 
-  function updateDedupChip() {
-    dom.btnDedup.classList.toggle("is-on", state.reduceDuplicates);
-    dom.btnDedup.setAttribute("aria-pressed", String(state.reduceDuplicates));
-    if (state.reduceDuplicates) {
-      dom.dedupLabel.textContent =
-        state.collapsedCount > 0 ? `중복줄임 -${state.collapsedCount}` : "중복줄임 ON";
-    } else {
-      dom.dedupLabel.textContent = "중복줄임 OFF";
+  function renderCategoryStrip() {
+    const cats = state.mode === "community" ? COMMUNITY_CATEGORIES : NEWS_CATEGORIES;
+    const current = activeCategory();
+    const dedupText = state.reduceDuplicates
+      ? state.collapsedCount > 0
+        ? `중복줄임 -${state.collapsedCount}`
+        : "중복줄임 ON"
+      : "중복줄임 OFF";
+
+    dom.categoryStrip.innerHTML =
+      cats
+        .map(
+          (c) =>
+            `<button class="cat-chip ${c.id === current ? "active" : ""}" data-category="${c.id}" type="button">${escapeHtml(c.label)}</button>`
+        )
+        .join("") +
+      `<button id="btn-dedup" class="cat-chip dedup-chip ${state.reduceDuplicates ? "is-on" : ""}" type="button" aria-pressed="${state.reduceDuplicates}">${escapeHtml(dedupText)}</button>`;
+
+    dom.categoryStrip.querySelectorAll(".cat-chip[data-category]").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        const cat = chip.dataset.category;
+        if (cat === activeCategory()) return;
+        setActiveCategory(cat);
+        renderCategoryStrip();
+        computeViewFromRaw();
+      });
+    });
+
+    const dedupBtn = document.getElementById("btn-dedup");
+    if (dedupBtn) {
+      dedupBtn.addEventListener("click", toggleDedup);
     }
   }
 
   function scoreArticleLocal(item) {
     const prefs = state.preferences;
     let score = 0;
-    for (const kw of item.keywords || []) {
-      score += prefs.keywords?.[kw] || 0;
-    }
+    for (const kw of item.keywords || []) score += prefs.keywords?.[kw] || 0;
     score += prefs.categories?.[item.category] || 0;
     score += prefs.sources?.[item.source] || 0;
-    if (item.topicKey && prefs.dislikedTopics?.[item.topicKey]) {
-      score -= 6.0;
-    }
-    if (prefs.reactions?.[item.id] === "dislike") {
-      score -= 10.0;
-    }
+    if (item.topicKey && prefs.dislikedTopics?.[item.topicKey]) score -= 6.0;
+    if (prefs.reactions?.[item.id] === "dislike") score -= 10.0;
     return Math.round(score * 100) / 100;
   }
 
   function computeViewFromRaw() {
-    const sourcePool = state.rawItems.map((x) => ({ ...x }));
+    const base = state.mode === "community" ? state.rawCommunity : state.rawNews;
+    const sourcePool = base.map((x) => ({ ...x }));
+    const cat = activeCategory();
 
-    let pool = sourcePool;
-    if (state.category === "kr") {
-      pool = sourcePool.filter((x) => x.lang === "ko");
-    } else if (state.category === "en") {
-      pool = sourcePool.filter((x) => x.lang === "en");
-    } else if (state.category === "global") {
-      pool = sourcePool.filter((x) => x.region === "global");
-    } else if (state.category === "economy") {
-      pool = sourcePool.filter((x) => x.category === "economy");
-    }
+    let pool = cat === "all" ? sourcePool : sourcePool.filter((x) => x.category === cat);
 
     let collapsed = 0;
     if (state.reduceDuplicates) {
-      pool.sort((a, b) => (a.clusterRank || 0) - (b.clusterRank || 0) || (b.publishedAt || 0) - (a.publishedAt || 0));
+      pool.sort(
+        (a, b) => (a.clusterRank || 0) - (b.clusterRank || 0) || (b.publishedAt || 0) - (a.publishedAt || 0)
+      );
       const seen = new Set();
       const deduped = [];
       for (const item of pool) {
@@ -300,17 +352,37 @@
     }
 
     if (state.mode === "live") {
-      // Strictly newest-first real-time stream (gently demoting strongly disliked topics)
+      // Strictly newest-first across ALL real-time updating news
       pool.sort((a, b) => {
         const aDem = a.interestScore <= -5.0 ? 0 : 1;
         const bDem = b.interestScore <= -5.0 ? 0 : 1;
         if (aDem !== bDem) return bDem - aDem;
         return (b.publishedAt || 0) - (a.publishedAt || 0);
       });
+    } else if (state.mode === "community") {
+      pool.sort((a, b) => {
+        const aDem = a.interestScore <= -5.0 ? 0 : 1;
+        const bDem = b.interestScore <= -5.0 ? 0 : 1;
+        if (aDem !== bDem) return bDem - aDem;
+        return b.majorScore - a.majorScore;
+      });
+      if (cat === "all") {
+        // Interleave Korean communities & Global communities (HN/Reddit) cleanly
+        const kr = pool.filter((x) => x.lang === "ko");
+        const en = pool.filter((x) => x.lang === "en");
+        const mixed = [];
+        let i = 0;
+        let j = 0;
+        while (i < kr.length || j < en.length) {
+          if (i < kr.length) mixed.push(kr[i++]);
+          if (i < kr.length) mixed.push(kr[i++]);
+          if (j < en.length) mixed.push(en[j++]);
+        }
+        pool = mixed;
+      }
     } else {
-      // Major headlines ranked by importance + interest boost
       pool.sort((a, b) => b.majorScore - a.majorScore);
-      if (state.category === "all") {
+      if (cat === "all") {
         const kr = pool.filter((x) => x.lang === "ko");
         const en = pool.filter((x) => x.lang === "en");
         const mixed = [];
@@ -326,7 +398,7 @@
 
     state.items = pool;
     state.collapsedCount = collapsed;
-    updateDedupChip();
+    renderCategoryStrip();
     renderFeed(true);
   }
 
@@ -339,31 +411,22 @@
     for (const kw of (keywords || []).slice(0, 6)) {
       if (!kw) continue;
       const val = Math.round(((prefs.keywords[kw] || 0) + sign * kwStep) * 100) / 100;
-      if (Math.abs(val) < 0.05) {
-        delete prefs.keywords[kw];
-      } else {
-        prefs.keywords[kw] = Math.max(-15, Math.min(15, val));
-      }
+      if (Math.abs(val) < 0.05) delete prefs.keywords[kw];
+      else prefs.keywords[kw] = Math.max(-15, Math.min(15, val));
     }
-
     if (category) {
       const val = Math.round(((prefs.categories[category] || 0) + sign * catStep) * 100) / 100;
       if (Math.abs(val) < 0.05) delete prefs.categories[category];
       else prefs.categories[category] = Math.max(-10, Math.min(10, val));
     }
-
     if (source) {
       const val = Math.round(((prefs.sources[source] || 0) + sign * srcStep) * 100) / 100;
       if (Math.abs(val) < 0.05) delete prefs.sources[source];
       else prefs.sources[source] = Math.max(-10, Math.min(10, val));
     }
-
     if (topicKey) {
-      if (sign < 0 && wasDislike) {
-        prefs.dislikedTopics[topicKey] = Math.floor(Date.now() / 1000);
-      } else if (sign > 0 && wasDislike) {
-        delete prefs.dislikedTopics[topicKey];
-      }
+      if (sign < 0 && wasDislike) prefs.dislikedTopics[topicKey] = Math.floor(Date.now() / 1000);
+      else if (sign > 0 && wasDislike) delete prefs.dislikedTopics[topicKey];
     }
   }
 
@@ -408,6 +471,7 @@
     const isEnglishDisplayed = showOrig && item.lang === "en";
     const isFresh = state.newlyAddedIds.has(item.id);
     const isInterestMatch = (item.interestScore || 0) >= 2.0;
+    const isCommunity = item.itemType === "community";
     const relatedCount = Array.isArray(item.relatedStories) ? item.relatedStories.length : 0;
     const keywords = Array.isArray(item.keywords) ? item.keywords.slice(0, 3) : [];
 
@@ -417,10 +481,12 @@
       <div class="meta-line">
         ${isFresh ? '<span class="new-live-tag">NEW</span>' : ""}
         ${item.isBreaking ? '<span class="breaking-tag">속보</span>' : ""}
+        ${item.categoryLabel ? `<span class="category-tag">${escapeHtml(item.categoryLabel)}</span>` : ""}
         ${isInterestMatch ? '<span class="interest-match-tag">관심 주제</span>' : ""}
         <span class="source-name">${escapeHtml(item.source)}</span>
         <span class="meta-dot">·</span>
         <span class="time-ago">${escapeHtml(formatRelativeTime(item.publishedAt))}</span>
+        ${item.communityMeta ? `<span class="community-meta-tag">${escapeHtml(item.communityMeta)}</span>` : ""}
         ${
           item.translated
             ? `<span class="translated-tag">${showOrig ? "영문 원문" : "자동번역"}</span>`
@@ -442,7 +508,7 @@
       }
       <div class="story-footer">
         <a class="read-link" href="${escapeHtml(item.link)}" target="_blank" rel="noopener noreferrer">
-          <span>원문 기사 보기</span>
+          <span>${isCommunity ? "원문 글 보기" : "원문 기사 보기"}</span>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
             <line x1="7" y1="17" x2="17" y2="7" />
             <polyline points="7 7 17 7 17 17" />
@@ -460,6 +526,10 @@
     linkEl.addEventListener("click", (ev) => {
       ev.stopPropagation();
       if (state.autoplay) setAutoplay(false, true);
+      if (window.AndroidBridge && window.AndroidBridge.openExternalUrl) {
+        ev.preventDefault();
+        window.AndroidBridge.openExternalUrl(item.link);
+      }
     });
 
     const clusterBtn = content.querySelector(".cluster-btn");
@@ -481,10 +551,14 @@
     dom.feed.innerHTML = "";
 
     if (!state.items.length) {
+      const emptySub =
+        state.mode === "community" && activeCategory() === "reddit"
+          ? "현재 네트워크에서 레딧 응답이 제한되었거나 로딩 중입니다. 잠시 후 새로고침해 주세요."
+          : "오른쪽 상단 새로고침 버튼을 누르거나 다른 분야를 선택해 보세요.";
       dom.feed.innerHTML = `
         <div class="loading-slide">
-          <p class="loading-title">표시할 뉴스가 없습니다</p>
-          <p class="loading-sub">오른쪽 상단 새로고침 버튼을 눌러 다시 불러와 보세요.</p>
+          <p class="loading-title">표시할 항목이 없습니다</p>
+          <p class="loading-sub">${escapeHtml(emptySub)}</p>
         </div>
       `;
       dom.slideCounter.textContent = "0 / 0";
@@ -607,11 +681,9 @@
     const offset = RING_CIRCUMFERENCE * (1 - ratio);
     dom.ringProgress.style.strokeDashoffset = `${offset.toFixed(2)}`;
 
-    if (!state.autoplay) {
-      dom.autoplayLabel.textContent = "정지";
-    } else if (state.holdPaused) {
-      dom.autoplayLabel.textContent = "잠깐멈춤";
-    } else {
+    if (!state.autoplay) dom.autoplayLabel.textContent = "정지";
+    else if (state.holdPaused) dom.autoplayLabel.textContent = "잠깐멈춤";
+    else {
       const remain = Math.max(1, Math.ceil((totalMs - state.elapsedMs) / 1000));
       dom.autoplayLabel.textContent = `${remain}초`;
     }
@@ -621,9 +693,7 @@
     if (!state.items.length) return;
     const wrapped = ((nextIdx % state.items.length) + state.items.length) % state.items.length;
     const targetSlide = dom.feed.querySelector(`.news-slide[data-index="${wrapped}"]`);
-    if (targetSlide) {
-      targetSlide.scrollIntoView({ behavior: "smooth", block: "start" });
-    }
+    if (targetSlide) targetSlide.scrollIntoView({ behavior: "smooth", block: "start" });
     onActiveIndexChanged(wrapped);
   }
 
@@ -667,12 +737,8 @@
     const prev = state.preferences.reactions?.[item.id] || null;
     const nextReaction = prev === targetReaction ? "none" : targetReaction;
 
-    // 1. Apply immediately locally & persist to localStorage (zero lag, works offline/in preview)
-    if (prev === "like") {
-      applyLocalDelta(item.keywords, item.category, item.source, item.topicKey, -1, false);
-    } else if (prev === "dislike") {
-      applyLocalDelta(item.keywords, item.category, item.source, item.topicKey, +1, true);
-    }
+    if (prev === "like") applyLocalDelta(item.keywords, item.category, item.source, item.topicKey, -1, false);
+    else if (prev === "dislike") applyLocalDelta(item.keywords, item.category, item.source, item.topicKey, +1, true);
 
     if (nextReaction === "like") {
       state.preferences.reactions[item.id] = "like";
@@ -693,15 +759,12 @@
       const kwPreview = (item.keywords || []).slice(0, 2).map((k) => `#${k}`).join(" ");
       showToast(kwPreview ? `관심사에 반영됨 (${kwPreview})` : "좋아요 · 관심사에 반영됨");
     } else if (nextReaction === "dislike") {
-      showToast("유사 주제 노출을 줄입니다 · 다음 속보로 이동");
-      setTimeout(() => {
-        goToIndex(state.activeIndex + 1);
-      }, 320);
+      showToast("유사 주제 노출을 줄입니다 · 다음으로 이동");
+      setTimeout(() => goToIndex(state.activeIndex + 1), 320);
     } else {
       showToast("관심사 표시를 취소했습니다");
     }
 
-    // 2. Best-effort background sync to local server (.cache/preferences.json)
     fetch("/api/reaction", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -719,11 +782,8 @@
   function toggleCurrentTranslation() {
     const item = state.items[state.activeIndex];
     if (!item || !item.translated) return;
-    if (state.showOriginalIds.has(item.id)) {
-      state.showOriginalIds.delete(item.id);
-    } else {
-      state.showOriginalIds.add(item.id);
-    }
+    if (state.showOriginalIds.has(item.id)) state.showOriginalIds.delete(item.id);
+    else state.showOriginalIds.add(item.id);
     const oldSlide = dom.feed.querySelector(`.news-slide[data-index="${state.activeIndex}"]`);
     if (oldSlide) {
       const replacement = renderSlideCard(item, state.activeIndex);
@@ -804,8 +864,8 @@
     if (!state.bookmarks.length) {
       dom.bookmarksList.innerHTML = `
         <div class="empty-bookmarks">
-          아직 저장한 속보가 없습니다.<br />
-          오른쪽 저장 버튼을 눌러 관심 기사를 모아보세요.
+          아직 저장한 글이 없습니다.<br />
+          오른쪽 저장 버튼을 눌러 관심 뉴스·이슈를 모아보세요.
         </div>
       `;
       return;
@@ -850,7 +910,7 @@
       dom.interestsBody.innerHTML = `
         <div class="empty-bookmarks">
           아직 기록된 관심사가 없습니다.<br />
-          속보를 보면서 오른쪽 <strong>좋아요 / 덜보기</strong>를 누르면<br />
+          뉴스나 커뮤니티 이슈를 보며 <strong>좋아요 / 덜보기</strong>를 누르면<br />
           자동으로 관심 키워드를 학습해 피드에 반영합니다.
         </div>
       `;
@@ -861,7 +921,7 @@
     if (positive.length) {
       htmlStr += `
         <div class="interest-section">
-          <div class="interest-section-title">선호 키워드 (주요뉴스 우선 노출)</div>
+          <div class="interest-section-title">선호 키워드 (우선 노출)</div>
           <div class="interest-chips">
             ${positive
               .map(
@@ -921,20 +981,18 @@
     state.preferences = emptyPreferences();
     persistPreferences();
     renderInterestsDrawer();
-    if (state.rawItems.length) {
-      computeViewFromRaw();
-    }
+    if (state.rawNews.length || state.rawCommunity.length) computeViewFromRaw();
     showToast("관심사 기록을 초기화했습니다");
     fetch("/api/preferences/reset", { method: "POST" }).catch(() => {});
   }
 
-  function buildApiUrl(basePath, includeRaw = true) {
+  function buildApiUrl(basePath) {
     const params = new URLSearchParams({
       mode: state.mode,
-      category: state.category,
+      category: activeCategory(),
       dedup: state.reduceDuplicates ? "1" : "0",
+      raw: "1",
     });
-    if (includeRaw) params.set("raw", "1");
     return `${basePath}?${params.toString()}`;
   }
 
@@ -948,46 +1006,49 @@
         persistPreferences();
       }
     } catch {
-      // keep localStorage preferences
+      // keep localStorage
     }
   }
 
   async function fetchNews(forceRefresh = false, markIncomingNew = false) {
     dom.btnRefresh.classList.add("spinning");
     try {
-      const url = buildApiUrl(forceRefresh ? "/api/refresh" : "/api/news", true);
+      const url = buildApiUrl(forceRefresh ? "/api/refresh" : "/api/news");
       const res = await fetch(url, { method: forceRefresh ? "POST" : "GET" });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
-      const raw = Array.isArray(data.rawItems) ? data.rawItems : Array.isArray(data.items) ? data.items : [];
+      const nextNews = Array.isArray(data.rawNews) ? data.rawNews : [];
+      const nextComm = Array.isArray(data.rawCommunity) ? data.rawCommunity : [];
+      const allIncoming = [...nextNews, ...nextComm];
 
       if (markIncomingNew && state.knownIds.size > 0) {
         state.newlyAddedIds.clear();
-        raw.forEach((it) => {
+        allIncoming.forEach((it) => {
           if (!state.knownIds.has(it.id)) state.newlyAddedIds.add(it.id);
         });
       } else {
         state.newlyAddedIds.clear();
       }
-      raw.forEach((it) => state.knownIds.add(it.id));
+      allIncoming.forEach((it) => state.knownIds.add(it.id));
 
-      state.rawItems = raw;
+      state.rawNews = nextNews;
+      state.rawCommunity = nextComm;
       state.updatedAt = data.updatedAt || Math.floor(Date.now() / 1000);
-      state.pendingNewCount = 0;
       dom.newBanner.classList.add("hidden");
       computeViewFromRaw();
 
       if (forceRefresh) {
-        const modeText = state.mode === "live" ? "실시간 속보" : "주요뉴스";
-        showToast(`${modeText} ${state.items.length}건 갱신 완료`);
+        const label =
+          state.mode === "live" ? "실시간 뉴스" : state.mode === "community" ? "커뮤니티 이슈" : "주요뉴스";
+        showToast(`${label} ${state.items.length}건 갱신 완료`);
       }
     } catch (err) {
-      if (state.rawItems.length) {
+      if (state.rawNews.length || state.rawCommunity.length) {
         computeViewFromRaw();
         if (forceRefresh) showToast("최신 캐시 기준으로 정렬했습니다");
       } else {
         console.error(err);
-        showToast("뉴스를 불러오지 못했습니다. 다시 시도해 주세요.");
+        showToast("데이터를 불러오지 못했습니다. 다시 시도해 주세요.");
       }
     } finally {
       dom.btnRefresh.classList.remove("spinning");
@@ -996,13 +1057,13 @@
 
   async function pollLiveStream() {
     try {
-      const res = await fetch(buildApiUrl("/api/news", true));
+      const res = await fetch(buildApiUrl("/api/news"));
       if (!res.ok) return;
       const data = await res.json();
-      const raw = Array.isArray(data.rawItems) ? data.rawItems : [];
-      if (!raw.length) return;
-
-      const fresh = raw.filter((it) => !state.knownIds.has(it.id));
+      const nextNews = Array.isArray(data.rawNews) ? data.rawNews : [];
+      const nextComm = Array.isArray(data.rawCommunity) ? data.rawCommunity : [];
+      const targetList = state.mode === "community" ? nextComm : nextNews;
+      const fresh = targetList.filter((it) => !state.knownIds.has(it.id));
       if (!fresh.length) return;
 
       if (state.mode === "live" && state.activeIndex === 0 && !state.openDrawer) {
@@ -1010,12 +1071,13 @@
           state.knownIds.add(it.id);
           state.newlyAddedIds.add(it.id);
         });
-        state.rawItems = raw;
+        state.rawNews = nextNews;
+        state.rawCommunity = nextComm;
         computeViewFromRaw();
-        showToast(`실시간 새 속보 +${fresh.length}건 추가됨`);
+        showToast(`실시간 새 뉴스 +${fresh.length}건 추가됨`);
       } else {
-        state.pendingNewCount = fresh.length;
-        dom.newBanner.textContent = `실시간 새 속보 +${fresh.length}건 도착 · 보기`;
+        const label = state.mode === "community" ? "커뮤니티 새 이슈" : "실시간 새 뉴스";
+        dom.newBanner.textContent = `${label} +${fresh.length}건 도착 · 보기`;
         dom.newBanner.classList.remove("hidden");
       }
     } catch {
@@ -1030,12 +1092,17 @@
     dom.tabMajor.setAttribute("aria-selected", String(nextMode === "major"));
     dom.tabLive.classList.toggle("active", nextMode === "live");
     dom.tabLive.setAttribute("aria-selected", String(nextMode === "live"));
-    if (state.rawItems.length) {
-      computeViewFromRaw();
-    } else {
-      fetchNews(false);
-    }
-    showToast(nextMode === "live" ? "실시간 최신 속보 피드" : "핵심 주요뉴스 피드");
+    dom.tabCommunity.classList.toggle("active", nextMode === "community");
+    dom.tabCommunity.setAttribute("aria-selected", String(nextMode === "community"));
+    dom.categoryStrip.scrollTo({ left: 0, behavior: "instant" });
+    computeViewFromRaw();
+    const toastMsg =
+      nextMode === "live"
+        ? "실시간 전체 업데이트 뉴스 피드"
+        : nextMode === "community"
+        ? "커뮤니티 핫 이슈 피드"
+        : "핵심 주요뉴스 피드";
+    showToast(toastMsg);
   }
 
   function toggleDedup() {
@@ -1045,15 +1112,11 @@
     } catch {
       // ignore
     }
-    if (state.rawItems.length) {
-      computeViewFromRaw();
-    } else {
-      fetchNews(false);
-    }
+    computeViewFromRaw();
     showToast(
       state.reduceDuplicates
         ? `동일 주제 중복 노출을 줄입니다 (-${state.collapsedCount}건)`
-        : "모든 기사를 중복 제한 없이 표시합니다"
+        : "모든 항목을 중복 제한 없이 표시합니다"
     );
   }
 
@@ -1104,9 +1167,7 @@
         const dx = Math.abs(e.clientX - pointerStart.x);
         const dy = Math.abs(e.clientY - pointerStart.y);
         const dt = Date.now() - pointerStart.time;
-        if (dx < 10 && dy < 10 && dt < 220) {
-          setAutoplay(!state.autoplay);
-        }
+        if (dx < 10 && dy < 10 && dt < 220) setAutoplay(!state.autoplay);
       }
       pointerStart = null;
     };
@@ -1137,21 +1198,7 @@
   function bindEvents() {
     dom.tabMajor.addEventListener("click", () => switchMode("major"));
     dom.tabLive.addEventListener("click", () => switchMode("live"));
-    dom.btnDedup.addEventListener("click", toggleDedup);
-
-    dom.categoryStrip.querySelectorAll(".cat-chip[data-category]").forEach((chip) => {
-      chip.addEventListener("click", () => {
-        const cat = chip.dataset.category;
-        if (cat === state.category) return;
-        state.category = cat;
-        dom.categoryStrip
-          .querySelectorAll(".cat-chip[data-category]")
-          .forEach((c) => c.classList.remove("active"));
-        chip.classList.add("active");
-        if (state.rawItems.length) computeViewFromRaw();
-        else fetchNews(false);
-      });
-    });
+    dom.tabCommunity.addEventListener("click", () => switchMode("community"));
 
     dom.btnRefresh.addEventListener("click", () => fetchNews(true, true));
     dom.newBanner.addEventListener("click", () => fetchNews(false, true));
@@ -1171,6 +1218,15 @@
 
     dom.btnPrev.addEventListener("click", () => goToIndex(state.activeIndex - 1));
     dom.btnNext.addEventListener("click", () => goToIndex(state.activeIndex + 1));
+
+    // Delegate drawer external links to Android Chrome Custom Tabs when inside APK
+    document.addEventListener("click", (ev) => {
+      const a = ev.target.closest(".bookmark-item a");
+      if (a && window.AndroidBridge && window.AndroidBridge.openExternalUrl) {
+        ev.preventDefault();
+        window.AndroidBridge.openExternalUrl(a.href);
+      }
+    });
 
     window.addEventListener("keydown", (e) => {
       if (state.openDrawer) {
@@ -1204,13 +1260,34 @@
     bindFeedGestures();
   }
 
+  // Android Native Bridge integrations
+  let lastKeepScreenOn = null;
+  function syncAndroidKeepScreenOn() {
+    if (!window.AndroidBridge || !window.AndroidBridge.setKeepScreenOn) return;
+    const shouldKeep = isEffectivelyRunning();
+    if (shouldKeep !== lastKeepScreenOn) {
+      lastKeepScreenOn = shouldKeep;
+      window.AndroidBridge.setKeepScreenOn(shouldKeep);
+    }
+  }
+
+  window.__handleAndroidBack = function () {
+    if (state.openDrawer) {
+      closeAllDrawers();
+      return true;
+    }
+    return false;
+  };
+
   async function init() {
     updateBadges();
-    updateDedupChip();
+    renderCategoryStrip();
     bindEvents();
     await fetchServerPreferences();
     await fetchNews(false);
     setInterval(pollLiveStream, LIVE_POLL_MS);
+    setInterval(syncAndroidKeepScreenOn, 1000);
+    syncAndroidKeepScreenOn();
     requestAnimationFrame(tick);
   }
 

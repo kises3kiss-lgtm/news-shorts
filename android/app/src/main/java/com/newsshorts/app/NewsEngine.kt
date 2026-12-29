@@ -49,6 +49,7 @@ data class RelatedStory(
 
 data class NewsArticle(
     val id: String,
+    val itemType: String = "news",
     var title: String,
     var summary: String,
     val originalTitle: String,
@@ -61,9 +62,11 @@ data class NewsArticle(
     val lang: String,
     val region: String,
     val category: String,
+    val categoryLabel: String,
     val accent: String,
     val publishedAt: Long,
     val isBreaking: Boolean,
+    val communityMeta: String = "",
     var translated: Boolean = false,
     var keywords: List<String> = emptyList(),
     var topicKey: String = "",
@@ -78,6 +81,7 @@ data class NewsArticle(
     fun toJson(): JSONObject {
         val obj = JSONObject()
         obj.put("id", id)
+        obj.put("itemType", itemType)
         obj.put("title", title)
         obj.put("summary", summary)
         obj.put("originalTitle", originalTitle)
@@ -90,9 +94,11 @@ data class NewsArticle(
         obj.put("lang", lang)
         obj.put("region", region)
         obj.put("category", category)
+        obj.put("categoryLabel", categoryLabel)
         obj.put("accent", accent)
         obj.put("publishedAt", publishedAt)
         obj.put("isBreaking", isBreaking)
+        obj.put("communityMeta", communityMeta)
         obj.put("translated", translated)
         obj.put("keywords", JSONArray(keywords))
         obj.put("topicKey", topicKey)
@@ -140,8 +146,10 @@ data class NewsArticle(
                     )
                 }
             }
+            val cat = obj.optString("category", "society")
             return NewsArticle(
                 id = obj.optString("id"),
+                itemType = obj.optString("itemType", "news"),
                 title = obj.optString("title"),
                 summary = obj.optString("summary"),
                 originalTitle = obj.optString("originalTitle"),
@@ -153,10 +161,12 @@ data class NewsArticle(
                 feedId = obj.optString("feedId"),
                 lang = obj.optString("lang", "ko"),
                 region = obj.optString("region", "kr"),
-                category = obj.optString("category", "kr"),
+                category = cat,
+                categoryLabel = obj.optString("categoryLabel", cat),
                 accent = obj.optString("accent", "#E12D39"),
                 publishedAt = obj.optLong("publishedAt"),
                 isBreaking = obj.optBoolean("isBreaking"),
+                communityMeta = obj.optString("communityMeta", ""),
                 translated = obj.optBoolean("translated"),
                 keywords = kwList,
                 topicKey = obj.optString("topicKey"),
@@ -172,16 +182,17 @@ data class NewsArticle(
 class NewsEngine(context: Context) {
 
     private val filesDir: File = context.filesDir
-    private val translationCacheFile = File(filesDir, "translations.json")
+    private val translationCacheFile = File(filesDir, "translations_v2.json")
     private val prefsFile = File(filesDir, "preferences.json")
-    private val lastFeedFile = File(filesDir, "last_feed.json")
+    private val lastFeedFile = File(filesDir, "last_feed_v2.json")
 
-    private val feedPool = Executors.newFixedThreadPool(8)
-    private val translatePool = Executors.newFixedThreadPool(6)
+    private val feedPool = Executors.newFixedThreadPool(12)
+    private val translatePool = Executors.newFixedThreadPool(8)
     private val scheduler: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor()
 
     private val dataLock = Any()
-    private var articles: List<NewsArticle> = emptyList()
+    private var newsArticles: List<NewsArticle> = emptyList()
+    private var communityArticles: List<NewsArticle> = emptyList()
     private var updatedAt: Long = 0L
     @Volatile private var refreshing: Boolean = false
     private val initialLatch = CountDownLatch(1)
@@ -231,82 +242,105 @@ class NewsEngine(context: Context) {
             refreshing = true
         }
         try {
-            val futures = FEEDS.map { spec ->
-                feedPool.submit(Callable { fetchSingleFeed(spec) })
+            val newsFutures = NEWS_FEEDS.map { spec ->
+                feedPool.submit(Callable { fetchRssFeed(spec, "news") })
             }
-            val raw = mutableListOf<NewsArticle>()
-            for (f in futures) {
+            val commFutures = listOf(
+                feedPool.submit(Callable { fetchRssFeed(GEEKNEWS_FEED, "community") }),
+                feedPool.submit(Callable { fetchArcaLive(18) }),
+                feedPool.submit(Callable { fetchDogdrip(12) }),
+                feedPool.submit(Callable { fetchClien(10) }),
+                feedPool.submit(Callable { fetchHackerNews(14) }),
+                feedPool.submit(Callable { fetchRedditSub("worldnews", 8) }),
+                feedPool.submit(Callable { fetchRedditSub("technology", 8) }),
+                feedPool.submit(Callable { fetchRedditSub("science", 6) }),
+                feedPool.submit(Callable { fetchRedditSub("korea", 6) })
+            )
+
+            val rawNews = mutableListOf<NewsArticle>()
+            for (f in newsFutures) {
                 try {
-                    raw.addAll(f.get(12, TimeUnit.SECONDS))
+                    rawNews.addAll(f.get(12, TimeUnit.SECONDS))
                 } catch (_: Throwable) {
                 }
             }
 
-            if (raw.isEmpty()) return
-
-            // Exact link / near-exact title deduplication
-            val priority = mapOf("global" to 3, "economy" to 2, "kr" to 1)
-            val byKey = LinkedHashMap<String, NewsArticle>()
-            for (item in raw) {
-                val normTitle = item.originalTitle.lowercase(Locale.ROOT)
-                    .replace(NON_WORD_RE, "").take(36)
-                val linkKey = item.link.substringBefore("?")
-                val existing = byKey[linkKey] ?: byKey[normTitle]
-                if (existing != null) {
-                    val pNew = priority[item.category] ?: 0
-                    val pOld = priority[existing.category] ?: 0
-                    if (pNew > pOld) {
-                        if (item.image.isEmpty() && existing.image.isNotEmpty()) {
-                            item.image = existing.image
-                        }
-                        byKey[linkKey] = item
-                        byKey[normTitle] = item
-                    } else if (existing.image.isEmpty() && item.image.isNotEmpty()) {
-                        existing.image = item.image
-                    }
-                } else {
-                    byKey[linkKey] = item
-                    byKey[normTitle] = item
-                }
-            }
-
-            val uniqueMap = LinkedHashMap<String, NewsArticle>()
-            for (item in byKey.values) uniqueMap[item.id] = item
-            val sortedUnique = uniqueMap.values.sortedByDescending { it.publishedAt }
-
-            val krPool = sortedUnique.filter { it.lang == "ko" }.take(50)
-            val enPool = sortedUnique.filter { it.lang == "en" }.take(42)
-
-            // Translate international English headlines & summaries in parallel
-            val transFutures = enPool.map { item ->
-                translatePool.submit(Callable { translateArticle(item) })
-            }
-            val enTranslated = mutableListOf<NewsArticle>()
-            for (tf in transFutures) {
+            val rawComm = mutableListOf<NewsArticle>()
+            for (f in commFutures) {
                 try {
-                    enTranslated.add(tf.get(8, TimeUnit.SECONDS))
+                    rawComm.addAll(f.get(12, TimeUnit.SECONDS))
                 } catch (_: Throwable) {
                 }
             }
+
+            val uniqueNews = dedupExact(rawNews).sortedByDescending { it.publishedAt }
+            val krNews = uniqueNews.filter { it.lang == "ko" }.take(110)
+            val enNews = uniqueNews.filter { it.lang == "en" }.take(65)
+
+            val uniqueComm = dedupExact(rawComm)
+            val krComm = uniqueComm.filter { it.lang == "ko" }.take(55)
+            val enComm = uniqueComm.filter { it.lang == "en" }.take(35)
+
+            // Batch-translate EN news + EN community posts gently to prevent 429
+            translateBatchArticles(enNews + enComm)
             saveTranslationCache()
 
-            val combined = (krPool + enTranslated).map { item ->
+            val allNews = (krNews + enNews).map { item ->
                 item.keywords = extractKeywords(item.title, item.summary)
                 item
             }
+            val clusteredNews = if (allNews.isNotEmpty()) clusterByTopic(allNews) else emptyList()
 
-            val clustered = clusterByTopic(combined)
+            val allComm = (krComm + enComm).map { item ->
+                item.keywords = extractKeywords(item.title, item.summary)
+                item
+            }
+            val clusteredComm = if (allComm.isNotEmpty()) clusterByTopic(allComm) else emptyList()
 
             synchronized(dataLock) {
-                articles = clustered
+                if (clusteredNews.isNotEmpty()) newsArticles = clusteredNews
+                if (clusteredComm.isNotEmpty()) communityArticles = clusteredComm
                 updatedAt = System.currentTimeMillis() / 1000L
             }
-            saveLastFeedCache(clustered)
+            if (clusteredNews.isNotEmpty() || clusteredComm.isNotEmpty()) {
+                saveLastFeedCache(newsArticles, communityArticles)
+            }
         } finally {
             synchronized(dataLock) {
                 refreshing = false
             }
         }
+    }
+
+    private fun dedupExact(raw: List<NewsArticle>): List<NewsArticle> {
+        val priority = mapOf(
+            "science" to 6, "tech" to 5, "politics" to 4, "economy" to 4,
+            "global" to 3, "culture" to 3, "society" to 1
+        )
+        val byKey = LinkedHashMap<String, NewsArticle>()
+        for (item in raw) {
+            val normTitle = item.originalTitle.lowercase(Locale.ROOT)
+                .replace(NON_WORD_RE, "").take(36)
+            val linkKey = item.link.replace(Regex("""([?&])(utm_[^&]+|plink=[^&]+)&?"""), "$1").trimEnd('?', '&')
+            val existing = byKey[linkKey] ?: byKey[normTitle]
+            if (existing != null) {
+                val pNew = priority[item.category] ?: 0
+                val pOld = priority[existing.category] ?: 0
+                if (pNew > pOld) {
+                    if (item.image.isEmpty() && existing.image.isNotEmpty()) item.image = existing.image
+                    byKey[linkKey] = item
+                    byKey[normTitle] = item
+                } else if (existing.image.isEmpty() && item.image.isNotEmpty()) {
+                    existing.image = item.image
+                }
+            } else {
+                byKey[linkKey] = item
+                byKey[normTitle] = item
+            }
+        }
+        val uniqueMap = LinkedHashMap<String, NewsArticle>()
+        for (item in byKey.values) uniqueMap[item.id] = item
+        return uniqueMap.values.toList()
     }
 
     fun getSnapshotJson(
@@ -315,30 +349,26 @@ class NewsEngine(context: Context) {
         reduceDuplicates: Boolean = true,
         includeRaw: Boolean = false
     ): String {
-        // On cold first install with no cache, wait briefly for initial live fetch
-        if (articles.isEmpty()) {
+        if (newsArticles.isEmpty() && communityArticles.isEmpty()) {
             try {
-                initialLatch.await(11, TimeUnit.SECONDS)
+                initialLatch.await(12, TimeUnit.SECONDS)
             } catch (_: InterruptedException) {
             }
         }
 
-        val allItems: List<NewsArticle>
+        val newsCopy: List<NewsArticle>
+        val commCopy: List<NewsArticle>
         val ts: Long
         val isRef: Boolean
         synchronized(dataLock) {
-            allItems = articles.map { it.copy() }
+            newsCopy = newsArticles.map { it.copy() }
+            commCopy = communityArticles.map { it.copy() }
             ts = updatedAt
             isRef = refreshing
         }
 
-        var pool = when (category) {
-            "kr" -> allItems.filter { it.lang == "ko" }
-            "en" -> allItems.filter { it.lang == "en" }
-            "global" -> allItems.filter { it.region == "global" }
-            "economy" -> allItems.filter { it.category == "economy" }
-            else -> allItems
-        }
+        val basePool = if (mode == "community") commCopy else newsCopy
+        var pool = if (category == "all") basePool else basePool.filter { it.category == category }
 
         var collapsedCount = 0
         if (reduceDuplicates) {
@@ -377,26 +407,29 @@ class NewsEngine(context: Context) {
             )
         }
 
-        val finalList: List<NewsArticle> = if (mode == "live") {
-            pool.sortedWith(
+        val finalList: List<NewsArticle> = when (mode) {
+            "live" -> pool.sortedWith(
                 compareByDescending<NewsArticle> { if (it.interestScore <= -5.0) 0 else 1 }
                     .thenByDescending { it.publishedAt }
             )
-        } else {
-            val ranked = pool.sortedByDescending { it.majorScore }
-            if (category == "all") {
-                val kr = ranked.filter { it.lang == "ko" }
-                val en = ranked.filter { it.lang == "en" }
-                val mixed = mutableListOf<NewsArticle>()
-                var i = 0
-                var j = 0
-                while (i < kr.size || j < en.size) {
-                    if (i < kr.size) mixed.add(kr[i++])
-                    if (j < en.size) mixed.add(en[j++])
-                }
-                mixed
-            } else {
-                ranked
+            "community" -> pool.sortedWith(
+                compareByDescending<NewsArticle> { if (it.interestScore <= -5.0) 0 else 1 }
+                    .thenByDescending { it.majorScore }
+            )
+            else -> {
+                val ranked = pool.sortedByDescending { it.majorScore }
+                if (category == "all") {
+                    val kr = ranked.filter { it.lang == "ko" }
+                    val en = ranked.filter { it.lang == "en" }
+                    val mixed = mutableListOf<NewsArticle>()
+                    var i = 0
+                    var j = 0
+                    while (i < kr.size || j < en.size) {
+                        if (i < kr.size) mixed.add(kr[i++])
+                        if (j < en.size) mixed.add(en[j++])
+                    }
+                    mixed
+                } else ranked
             }
         }
 
@@ -407,29 +440,34 @@ class NewsEngine(context: Context) {
             put("collapsedCount", collapsedCount)
             put("updatedAt", ts)
             put("refreshing", isRef)
-            put("totalRaw", allItems.size)
+            put("totalNews", newsCopy.size)
+            put("totalCommunity", commCopy.size)
             val itemsArr = JSONArray()
             for (it in finalList) itemsArr.put(it.toJson())
             put("items", itemsArr)
             if (includeRaw) {
-                val rawArr = JSONArray()
-                for (it in allItems) {
+                val rawNewsArr = JSONArray()
+                for (it in newsCopy) {
                     val (sc, rc) = scoreArticle(it)
                     it.interestScore = sc
                     it.reaction = rc
-                    rawArr.put(it.toJson())
+                    rawNewsArr.put(it.toJson())
                 }
-                put("rawItems", rawArr)
+                val rawCommArr = JSONArray()
+                for (it in commCopy) {
+                    val (sc, rc) = scoreArticle(it)
+                    it.interestScore = sc
+                    it.reaction = rc
+                    rawCommArr.put(it.toJson())
+                }
+                put("rawNews", rawNewsArr)
+                put("rawCommunity", rawCommArr)
             }
         }
         return out.toString()
     }
 
-    fun getPreferencesJson(): String {
-        synchronized(prefsLock) {
-            return buildPrefsJsonObject().toString()
-        }
-    }
+    fun getPreferencesJson(): String = synchronized(prefsLock) { buildPrefsJsonObject().toString() }
 
     fun recordReaction(
         articleId: String,
@@ -441,11 +479,8 @@ class NewsEngine(context: Context) {
     ): String {
         synchronized(prefsLock) {
             val prev = reactions[articleId]
-            if (prev == "like") {
-                applyDeltaLocked(keywords, category, source, topicKey, -1.0, false)
-            } else if (prev == "dislike") {
-                applyDeltaLocked(keywords, category, source, topicKey, +1.0, true)
-            }
+            if (prev == "like") applyDeltaLocked(keywords, category, source, topicKey, -1.0, false)
+            else if (prev == "dislike") applyDeltaLocked(keywords, category, source, topicKey, +1.0, true)
 
             when (reaction) {
                 "like" -> {
@@ -459,9 +494,8 @@ class NewsEngine(context: Context) {
                 else -> reactions.remove(articleId)
             }
 
-            if (reactions.size > 600) {
-                val toDrop = reactions.keys.take(reactions.size - 500)
-                toDrop.forEach { reactions.remove(it) }
+            if (reactions.size > 700) {
+                reactions.keys.take(reactions.size - 600).forEach { reactions.remove(it) }
             }
             prefsUpdatedAt = System.currentTimeMillis() / 1000L
             savePreferencesLocked()
@@ -529,43 +563,35 @@ class NewsEngine(context: Context) {
             else sourceWeights[source] = max(-10.0, min(10.0, v))
         }
         if (topicKey.isNotBlank()) {
-            if (sign < 0 && wasDislike) {
-                dislikedTopics[topicKey] = System.currentTimeMillis() / 1000L
-            } else if (sign > 0 && wasDislike) {
-                dislikedTopics.remove(topicKey)
-            }
+            if (sign < 0 && wasDislike) dislikedTopics[topicKey] = System.currentTimeMillis() / 1000L
+            else if (sign > 0 && wasDislike) dislikedTopics.remove(topicKey)
         }
     }
 
     private fun scoreArticle(item: NewsArticle): Pair<Double, String?> {
         synchronized(prefsLock) {
             var score = 0.0
-            for (kw in item.keywords) {
-                score += keywordWeights[kw] ?: 0.0
-            }
+            for (kw in item.keywords) score += keywordWeights[kw] ?: 0.0
             score += categoryWeights[item.category] ?: 0.0
             score += sourceWeights[item.source] ?: 0.0
-            if (item.topicKey.isNotEmpty() && dislikedTopics.containsKey(item.topicKey)) {
-                score -= 6.0
-            }
+            if (item.topicKey.isNotEmpty() && dislikedTopics.containsKey(item.topicKey)) score -= 6.0
             val react = reactions[item.id]
             if (react == "dislike") score -= 10.0
             return Pair(round2(score), react)
         }
     }
 
-    private fun buildPrefsJsonObject(): JSONObject {
-        return JSONObject().apply {
-            put("reactions", JSONObject(reactions as Map<*, *>))
-            put("keywords", JSONObject(keywordWeights as Map<*, *>))
-            put("categories", JSONObject(categoryWeights as Map<*, *>))
-            put("sources", JSONObject(sourceWeights as Map<*, *>))
-            put("dislikedTopics", JSONObject(dislikedTopics as Map<*, *>))
-            put("updatedAt", prefsUpdatedAt)
-        }
+    private fun buildPrefsJsonObject(): JSONObject = JSONObject().apply {
+        put("reactions", JSONObject(reactions as Map<*, *>))
+        put("keywords", JSONObject(keywordWeights as Map<*, *>))
+        put("categories", JSONObject(categoryWeights as Map<*, *>))
+        put("sources", JSONObject(sourceWeights as Map<*, *>))
+        put("dislikedTopics", JSONObject(dislikedTopics as Map<*, *>))
+        put("updatedAt", prefsUpdatedAt)
     }
 
-    private fun fetchSingleFeed(spec: FeedSpec): List<NewsArticle> {
+    // --- RSS / Atom Fetcher ---
+    private fun fetchRssFeed(spec: FeedSpec, itemType: String): List<NewsArticle> {
         val result = mutableListOf<NewsArticle>()
         val xmlBody = httpGet(spec.url, 8000) ?: return result
         try {
@@ -601,7 +627,7 @@ class NewsEngine(context: Context) {
                                     val txt = safeNextText(parser)
                                     if (link.isEmpty()) link = (href ?: txt).trim()
                                 }
-                                tag == "description" || tag == "summary" -> {
+                                tag == "description" || tag == "summary" || tag == "content" -> {
                                     if (desc.isEmpty()) desc = safeNextText(parser)
                                 }
                                 tag == "pubdate" || tag == "published" || tag == "updated" -> {
@@ -646,12 +672,14 @@ class NewsEngine(context: Context) {
                                     bestImg = bestImg.replace("/ace/standard/240/", "/ace/standard/800/")
                                 }
 
-                                val isBreaking = BREAKING_RE.containsMatchIn(cleanTitle) || (nowSec - pubSec <= 2700)
+                                val isBreaking = itemType == "news" &&
+                                    (BREAKING_RE.containsMatchIn(cleanTitle) || (nowSec - pubSec <= 1800))
                                 val id = sha1Hex("$link|$cleanTitle").take(12)
 
                                 result.add(
                                     NewsArticle(
                                         id = id,
+                                        itemType = itemType,
                                         title = cleanTitle,
                                         summary = cleanSum,
                                         originalTitle = cleanTitle,
@@ -664,9 +692,11 @@ class NewsEngine(context: Context) {
                                         lang = spec.lang,
                                         region = spec.region,
                                         category = spec.category,
+                                        categoryLabel = CATEGORY_LABELS[spec.category] ?: spec.category,
                                         accent = spec.accent,
                                         publishedAt = pubSec,
-                                        isBreaking = isBreaking
+                                        isBreaking = isBreaking,
+                                        communityMeta = if (itemType == "community") "테크·개발 이슈" else ""
                                     )
                                 )
                                 if (result.size >= spec.limit) break
@@ -681,16 +711,290 @@ class NewsEngine(context: Context) {
         return result
     }
 
-    private fun safeNextText(parser: XmlPullParser): String {
-        return try {
-            parser.nextText() ?: ""
-        } catch (_: Throwable) {
-            ""
+    // --- Community Fetchers ---
+    private fun fetchArcaLive(limit: Int): List<NewsArticle> {
+        val result = mutableListOf<NewsArticle>()
+        val body = httpGet("https://arca.live/b/live", 7000) ?: return result
+        val blocks = body.split("""<div class="vrow hybrid""").drop(1)
+        val nowSec = System.currentTimeMillis() / 1000L
+        val seen = HashSet<String>()
+
+        val titleRe1 = Regex(
+            """<a[^>]*class="[^"]*hybrid-title[^"]*"[^>]*href="(/b/live/(\d+)[^"]*)"[^>]*>(.*?)</a>""",
+            setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+        )
+        val titleRe2 = Regex(
+            """<a[^>]*href="(/b/live/(\d+)[^"]*)"[^>]*class="[^"]*title[^"]*"[^>]*>(.*?)</a>""",
+            setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+        )
+        val badgeSpanRe = Regex(
+            """<span[^>]*class="[^"]*(?:badge|info|comment-count)[^"]*"[^>]*>.*?</span>""",
+            setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+        )
+        val chanRe = Regex("""<a[^>]*class="[^"]*badge[^"]*"[^>]*>(.*?)</a>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+        val commentRe = Regex("""class="comment-count"[^>]*>\[?(\d+)]?""", RegexOption.IGNORE_CASE)
+        val timeRe = Regex("""<time[^>]*datetime="([^"]+)"""", RegexOption.IGNORE_CASE)
+        val imgRe = Regex("""<img[^>]+src="([^"]+)"""", RegexOption.IGNORE_CASE)
+
+        for (b in blocks) {
+            val head = b.take(200)
+            if (head.contains("notice") || head.contains("col-ad")) continue
+            val m = titleRe1.find(b) ?: titleRe2.find(b) ?: continue
+            val href = m.groupValues[1]
+            val postId = m.groupValues[2]
+            if (seen.contains(postId)) continue
+
+            val cleanedInner = badgeSpanRe.replace(m.groupValues[3], "")
+            val title = TRAILING_COMMENT_RE.replace(cleanHtml(cleanedInner, 140), "").trim()
+            if (title.length < 3 || title.contains("광고") || title.contains("공지")) continue
+
+            val channel = chanRe.find(b)?.groupValues?.getOrNull(1)?.let { cleanHtml(it, 30) }?.ifEmpty { "베스트" } ?: "베스트"
+            val cCount = commentRe.find(b)?.groupValues?.getOrNull(1)
+            val meta = if (cCount != null) "$channel · 댓글 $cCount" else "$channel 채널"
+
+            val dtStr = timeRe.find(b)?.groupValues?.getOrNull(1) ?: ""
+            var pubSec = parsePubDate(dtStr, nowSec - result.size * 300L)
+            if (pubSec > nowSec + 300) pubSec = nowSec
+
+            var img = imgRe.find(b)?.groupValues?.getOrNull(1)?.replace("&amp;", "&") ?: ""
+            if (img.startsWith("//")) img = "https:$img"
+            if (!img.startsWith("http")) img = ""
+
+            seen.add(postId)
+            val fullLink = "https://arca.live${href.substringBefore("?")}"
+            result.add(
+                NewsArticle(
+                    id = sha1Hex("$fullLink|$title").take(12),
+                    itemType = "community",
+                    title = title,
+                    summary = "아카라이브 실시간 베스트($channel 채널)에서 주목받고 있는 화제 글입니다.",
+                    originalTitle = title,
+                    originalSummary = "",
+                    link = fullLink,
+                    image = img,
+                    source = "아카라이브 베스트",
+                    sourceWeight = 1.15,
+                    feedId = "arca_live",
+                    lang = "ko",
+                    region = "kr",
+                    category = "arca",
+                    categoryLabel = "아카라이브",
+                    accent = "#16A34A",
+                    publishedAt = pubSec,
+                    isBreaking = false,
+                    communityMeta = meta
+                )
+            )
+            if (result.size >= limit) break
         }
+        return result
     }
+
+    private fun fetchDogdrip(limit: Int): List<NewsArticle> {
+        val result = mutableListOf<NewsArticle>()
+        val body = httpGet("https://www.dogdrip.net/dogdrip", 7000) ?: return result
+        val nowSec = System.currentTimeMillis() / 1000L
+        val seen = HashSet<String>()
+        val regex = Regex("""<a[^>]+href="(https://www\.dogdrip\.net/(\d+))"[^>]+class="[^"]*title-link[^"]*"[^>]*>(.*?)</a>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+        for (m in regex.findAll(body)) {
+            val url = m.groupValues[1]
+            val postId = m.groupValues[2]
+            val inner = m.groupValues[3]
+            if (seen.contains(postId)) continue
+            val title = cleanHtml(inner, 140)
+            if (title.length < 4 || title.contains("공지") || title.contains("이용 규칙")) continue
+            seen.add(postId)
+            result.add(
+                NewsArticle(
+                    id = sha1Hex("$url|$title").take(12),
+                    itemType = "community",
+                    title = title,
+                    summary = "개드립 인기 게시판에서 주목받고 있는 실시간 커뮤니티 이슈입니다.",
+                    originalTitle = title,
+                    originalSummary = "",
+                    link = url,
+                    image = "",
+                    source = "개드립",
+                    sourceWeight = 1.05,
+                    feedId = "dogdrip",
+                    lang = "ko",
+                    region = "kr",
+                    category = "kr_comm",
+                    categoryLabel = "국내커뮤",
+                    accent = "#2563EB",
+                    publishedAt = nowSec - result.size * 210L,
+                    isBreaking = false,
+                    communityMeta = "인기글"
+                )
+            )
+            if (result.size >= limit) break
+        }
+        return result
+    }
+
+    private fun fetchClien(limit: Int): List<NewsArticle> {
+        val result = mutableListOf<NewsArticle>()
+        val body = httpGet("https://www.clien.net/service/board/park", 7000) ?: return result
+        val nowSec = System.currentTimeMillis() / 1000L
+        val seen = HashSet<String>()
+        val regex = Regex("""<a[^>]+href="(/service/board/park/(\d+)[^"]*)"[^>]*>(.*?)</a>""", RegexOption.DOT_MATCHES_ALL)
+        for (m in regex.findAll(body)) {
+            val href = m.groupValues[1]
+            val postId = m.groupValues[2]
+            val inner = m.groupValues[3]
+            if (seen.contains(postId)) continue
+            val raw = cleanHtml(inner, 160)
+            if (raw.length < 10 || raw.contains("공지") || raw.contains("이용규칙")) continue
+            var title = CLIEN_TIME_SUFFIX_RE.replace(raw, "").trim()
+            title = CLIEN_DATE_SUFFIX_RE.replace(title, "").trim()
+            title = LEADING_DIGITS_RE.replace(title, "").trim()
+            title = TRAILING_DIGITS_RE.replace(title, "").trim()
+            if (title.length < 5) continue
+            seen.add(postId)
+            val fullLink = "https://www.clien.net${href.substringBefore("?")}"
+            result.add(
+                NewsArticle(
+                    id = sha1Hex("$fullLink|$title").take(12),
+                    itemType = "community",
+                    title = title,
+                    summary = "클리앙 모두의공원에서 올라온 최신 화제 글입니다.",
+                    originalTitle = title,
+                    originalSummary = "",
+                    link = fullLink,
+                    image = "",
+                    source = "클리앙",
+                    sourceWeight = 1.0,
+                    feedId = "clien_park",
+                    lang = "ko",
+                    region = "kr",
+                    category = "kr_comm",
+                    categoryLabel = "국내커뮤",
+                    accent = "#475569",
+                    publishedAt = nowSec - result.size * 200L,
+                    isBreaking = false,
+                    communityMeta = "모두의공원"
+                )
+            )
+            if (result.size >= limit) break
+        }
+        return result
+    }
+
+    private fun fetchHackerNews(limit: Int): List<NewsArticle> {
+        val result = mutableListOf<NewsArticle>()
+        val rawIds = httpGet("https://hacker-news.firebaseio.com/v0/topstories.json", 6000) ?: return result
+        val ids = try {
+            val arr = JSONArray(rawIds)
+            (0 until min(limit, arr.length())).map { arr.optLong(it) }
+        } catch (_: Throwable) {
+            return result
+        }
+        for (sid in ids) {
+            val raw = httpGet("https://hacker-news.firebaseio.com/v0/item/$sid.json", 5000) ?: continue
+            try {
+                val d = JSONObject(raw)
+                val title = d.optString("title").trim()
+                if (title.isEmpty()) continue
+                val hnUrl = "https://news.ycombinator.com/item?id=$sid"
+                val extUrl = d.optString("url", hnUrl)
+                val score = d.optInt("score", 0)
+                val comments = d.optInt("descendants", 0)
+                val host = runCatching { URL(extUrl).host.removePrefix("www.") }.getOrDefault("")
+                val summary = "Hacker News 인기 이슈 · 추천 $score · 댓글 $comments" + if (host.isNotEmpty()) " · $host" else ""
+                result.add(
+                    NewsArticle(
+                        id = sha1Hex("$hnUrl|$title").take(12),
+                        itemType = "community",
+                        title = title,
+                        summary = summary,
+                        originalTitle = title,
+                        originalSummary = summary,
+                        link = hnUrl,
+                        image = "",
+                        source = "Hacker News",
+                        sourceWeight = 1.25,
+                        feedId = "hacker_news",
+                        lang = "en",
+                        region = "global",
+                        category = "tech_comm",
+                        categoryLabel = "테크커뮤",
+                        accent = "#EA580C",
+                        publishedAt = d.optLong("time", System.currentTimeMillis() / 1000L),
+                        isBreaking = false,
+                        communityMeta = "▲ $score · 댓글 $comments"
+                    )
+                )
+            } catch (_: Throwable) {
+            }
+        }
+        return result
+    }
+
+    private fun fetchRedditSub(sub: String, limit: Int): List<NewsArticle> {
+        val result = mutableListOf<NewsArticle>()
+        val raw = httpGet(
+            "https://www.reddit.com/r/$sub/hot.json?limit=$limit",
+            6500,
+            "android:com.newsshorts.app:v1.1.0 (by /u/newsshorts)"
+        ) ?: return result
+        try {
+            val children = JSONObject(raw).optJSONObject("data")?.optJSONArray("children") ?: return result
+            for (i in 0 until children.length()) {
+                val d = children.optJSONObject(i)?.optJSONObject("data") ?: continue
+                if (d.optBoolean("stickied") || d.optBoolean("over_18")) continue
+                val title = cleanHtml(d.optString("title"), 160)
+                if (title.isEmpty()) continue
+                val link = "https://www.reddit.com${d.optString("permalink")}"
+                val score = d.optInt("score", 0)
+                val comments = d.optInt("num_comments", 0)
+                val selfText = cleanHtml(d.optString("selftext"), 190)
+                val summary = selfText.ifEmpty { "Reddit r/$sub 인기 토픽 · 추천 $score · 댓글 $comments" }
+                var img = ""
+                val imgs = d.optJSONObject("preview")?.optJSONArray("images")
+                if (imgs != null && imgs.length() > 0) {
+                    val rawUrl = imgs.optJSONObject(0)?.optJSONObject("source")?.optString("url") ?: ""
+                    img = rawUrl.replace("&amp;", "&")
+                }
+                result.add(
+                    NewsArticle(
+                        id = sha1Hex("$link|$title").take(12),
+                        itemType = "community",
+                        title = title,
+                        summary = summary,
+                        originalTitle = title,
+                        originalSummary = summary,
+                        link = link,
+                        image = if (img.startsWith("http")) img else "",
+                        source = "Reddit r/$sub",
+                        sourceWeight = 1.2,
+                        feedId = "reddit_$sub",
+                        lang = "en",
+                        region = "global",
+                        category = "reddit",
+                        categoryLabel = "레딧",
+                        accent = "#FF4500",
+                        publishedAt = d.optLong("created_utc", System.currentTimeMillis() / 1000L),
+                        isBreaking = false,
+                        communityMeta = "▲ $score · 댓글 $comments"
+                    )
+                )
+            }
+        } catch (_: Throwable) {
+        }
+        return result
+    }
+
+    private fun safeNextText(parser: XmlPullParser): String =
+        runCatching { parser.nextText() ?: "" }.getOrDefault("")
 
     private fun translateArticle(item: NewsArticle): NewsArticle {
         if (item.lang != "en") return item
+        if (item.originalSummary.isNotEmpty() && HAS_KO_RE.containsMatchIn(item.originalSummary)) {
+            val (trTitle, ok) = translateEnToKo(item.originalTitle)
+            item.title = trTitle
+            item.translated = ok
+            return item
+        }
         if (item.originalSummary.isNotEmpty()) {
             val combined = "${item.originalTitle}\n|||\n${item.originalSummary}"
             val (tr, ok) = translateEnToKo(combined)
@@ -703,15 +1007,84 @@ class NewsEngine(context: Context) {
             }
         }
         val (trTitle, ok1) = translateEnToKo(item.originalTitle)
-        val (trSum, ok2) = if (item.originalSummary.isNotEmpty()) {
-            translateEnToKo(item.originalSummary)
-        } else {
-            Pair("", false)
-        }
+        val (trSum, ok2) = if (item.originalSummary.isNotEmpty()) translateEnToKo(item.originalSummary) else Pair("", false)
         item.title = trTitle
         item.summary = trSum
         item.translated = ok1 || ok2
         return item
+    }
+
+    private fun translateBatchArticles(items: List<NewsArticle>) {
+        val texts = LinkedHashSet<String>()
+        for (it in items) {
+            if (it.lang != "en") continue
+            if (it.originalTitle.isNotBlank()) texts.add(it.originalTitle)
+            if (it.originalSummary.isNotBlank() && !HAS_KO_RE.containsMatchIn(it.originalSummary)) {
+                texts.add(it.originalSummary)
+            }
+        }
+        val missing = mutableListOf<String>()
+        val results = HashMap<String, Pair<String, Boolean>>()
+        for (t in texts) {
+            val key = sha1Hex(t).take(16)
+            val cached = translationCache[key]
+            if (cached != null) results[t] = Pair(cached, true)
+            else {
+                results[t] = Pair(t, false)
+                missing.add(t)
+            }
+        }
+
+        var idx = 0
+        val splitRe = Regex("""\s*@{4,6}\s*""")
+        while (idx < missing.size) {
+            val chunk = mutableListOf<String>()
+            var totalLen = 0
+            while (idx < missing.size && chunk.size < 6 && totalLen + missing[idx].length < 1350) {
+                chunk.add(missing[idx])
+                totalLen += missing[idx].length + 12
+                idx++
+            }
+            if (chunk.isEmpty()) {
+                chunk.add(missing[idx])
+                idx++
+            }
+            val joined = chunk.joinToString("\n@@@@@\n")
+            val (trJoined, ok) = translateEnToKo(joined)
+            if (ok) {
+                val parts = splitRe.split(trJoined).map { it.trim() }
+                if (parts.size == chunk.size) {
+                    for (i in chunk.indices) {
+                        val orig = chunk[i]
+                        val tr = parts[i]
+                        if (tr.isNotEmpty()) {
+                            translationCache[sha1Hex(orig).take(16)] = tr
+                            translationDirty = true
+                            results[orig] = Pair(tr, true)
+                        }
+                    }
+                    runCatching { Thread.sleep(180) }
+                    continue
+                }
+            }
+            for (orig in chunk) {
+                results[orig] = translateEnToKo(orig)
+                runCatching { Thread.sleep(150) }
+            }
+        }
+
+        for (it in items) {
+            if (it.lang != "en") continue
+            val (trT, ok1) = results[it.originalTitle] ?: Pair(it.originalTitle, false)
+            it.title = trT
+            var ok2 = false
+            if (it.originalSummary.isNotBlank() && !HAS_KO_RE.containsMatchIn(it.originalSummary)) {
+                val (trS, o2) = results[it.originalSummary] ?: Pair(it.originalSummary, false)
+                it.summary = trS
+                ok2 = o2
+            }
+            it.translated = ok1 || ok2
+        }
     }
 
     private fun translateEnToKo(text: String): Pair<String, Boolean> {
@@ -736,9 +1109,7 @@ class NewsEngine(context: Context) {
                 translationCache[key] = translated
                 translationDirty = true
                 Pair(translated, true)
-            } else {
-                Pair(text, false)
-            }
+            } else Pair(text, false)
         } catch (_: Throwable) {
             Pair(text, false)
         }
@@ -868,7 +1239,7 @@ class NewsEngine(context: Context) {
         return fallback
     }
 
-    private fun httpGet(urlStr: String, timeoutMs: Int): String? {
+    private fun httpGet(urlStr: String, timeoutMs: Int, ua: String = USER_AGENT): String? {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
@@ -876,14 +1247,12 @@ class NewsEngine(context: Context) {
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs
                 instanceFollowRedirects = true
-                setRequestProperty("User-Agent", USER_AGENT)
-                setRequestProperty("Accept", "application/rss+xml, application/xml, text/xml, application/json, */*")
+                setRequestProperty("User-Agent", ua)
+                setRequestProperty("Accept-Language", "ko-KR,ko;q=0.9,en;q=0.8")
             }
             if (conn.responseCode in 200..299) {
                 conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            } else {
-                null
-            }
+            } else null
         } catch (_: Throwable) {
             null
         } finally {
@@ -895,11 +1264,7 @@ class NewsEngine(context: Context) {
         try {
             if (!translationCacheFile.exists()) return
             val obj = JSONObject(translationCacheFile.readText(Charsets.UTF_8))
-            val keys = obj.keys()
-            while (keys.hasNext()) {
-                val k = keys.next()
-                translationCache[k] = obj.optString(k)
-            }
+            obj.keys().forEach { k -> translationCache[k] = obj.optString(k) }
         } catch (_: Throwable) {
         }
     }
@@ -907,7 +1272,7 @@ class NewsEngine(context: Context) {
     private fun saveTranslationCache() {
         if (!translationDirty) return
         try {
-            val snapshot = translationCache.entries.toList().takeLast(1400)
+            val snapshot = translationCache.entries.toList().takeLast(2200)
             val obj = JSONObject()
             for ((k, v) in snapshot) obj.put(k, v)
             translationCacheFile.writeText(obj.toString(), Charsets.UTF_8)
@@ -921,21 +1286,11 @@ class NewsEngine(context: Context) {
             try {
                 if (!prefsFile.exists()) return
                 val obj = JSONObject(prefsFile.readText(Charsets.UTF_8))
-                obj.optJSONObject("reactions")?.let { r ->
-                    r.keys().forEach { k -> reactions[k] = r.optString(k) }
-                }
-                obj.optJSONObject("keywords")?.let { m ->
-                    m.keys().forEach { k -> keywordWeights[k] = m.optDouble(k) }
-                }
-                obj.optJSONObject("categories")?.let { m ->
-                    m.keys().forEach { k -> categoryWeights[k] = m.optDouble(k) }
-                }
-                obj.optJSONObject("sources")?.let { m ->
-                    m.keys().forEach { k -> sourceWeights[k] = m.optDouble(k) }
-                }
-                obj.optJSONObject("dislikedTopics")?.let { m ->
-                    m.keys().forEach { k -> dislikedTopics[k] = m.optLong(k) }
-                }
+                obj.optJSONObject("reactions")?.let { r -> r.keys().forEach { k -> reactions[k] = r.optString(k) } }
+                obj.optJSONObject("keywords")?.let { m -> m.keys().forEach { k -> keywordWeights[k] = m.optDouble(k) } }
+                obj.optJSONObject("categories")?.let { m -> m.keys().forEach { k -> categoryWeights[k] = m.optDouble(k) } }
+                obj.optJSONObject("sources")?.let { m -> m.keys().forEach { k -> sourceWeights[k] = m.optDouble(k) } }
+                obj.optJSONObject("dislikedTopics")?.let { m -> m.keys().forEach { k -> dislikedTopics[k] = m.optLong(k) } }
                 prefsUpdatedAt = obj.optLong("updatedAt", 0L)
             } catch (_: Throwable) {
             }
@@ -953,15 +1308,20 @@ class NewsEngine(context: Context) {
         try {
             if (!lastFeedFile.exists()) return
             val obj = JSONObject(lastFeedFile.readText(Charsets.UTF_8))
-            val arr = obj.optJSONArray("items") ?: return
-            val loaded = mutableListOf<NewsArticle>()
-            for (i in 0 until arr.length()) {
-                val itemObj = arr.optJSONObject(i) ?: continue
-                loaded.add(NewsArticle.fromJson(itemObj))
+            val nArr = obj.optJSONArray("news")
+            val cArr = obj.optJSONArray("community")
+            val loadedNews = mutableListOf<NewsArticle>()
+            val loadedComm = mutableListOf<NewsArticle>()
+            if (nArr != null) {
+                for (i in 0 until nArr.length()) nArr.optJSONObject(i)?.let { loadedNews.add(NewsArticle.fromJson(it)) }
             }
-            if (loaded.isNotEmpty()) {
+            if (cArr != null) {
+                for (i in 0 until cArr.length()) cArr.optJSONObject(i)?.let { loadedComm.add(NewsArticle.fromJson(it)) }
+            }
+            if (loadedNews.isNotEmpty() || loadedComm.isNotEmpty()) {
                 synchronized(dataLock) {
-                    articles = loaded
+                    newsArticles = loadedNews
+                    communityArticles = loadedComm
                     updatedAt = obj.optLong("updatedAt", System.currentTimeMillis() / 1000L)
                 }
             }
@@ -969,13 +1329,14 @@ class NewsEngine(context: Context) {
         }
     }
 
-    private fun saveLastFeedCache(list: List<NewsArticle>) {
+    private fun saveLastFeedCache(newsList: List<NewsArticle>, commList: List<NewsArticle>) {
         try {
-            val arr = JSONArray()
-            for (it in list) arr.put(it.toJson())
+            val nArr = JSONArray().apply { newsList.forEach { put(it.toJson()) } }
+            val cArr = JSONArray().apply { commList.forEach { put(it.toJson()) } }
             val obj = JSONObject().apply {
                 put("updatedAt", System.currentTimeMillis() / 1000L)
-                put("items", arr)
+                put("news", nArr)
+                put("community", cArr)
             }
             lastFeedFile.writeText(obj.toString(), Charsets.UTF_8)
         } catch (_: Throwable) {
@@ -993,18 +1354,36 @@ class NewsEngine(context: Context) {
         private const val USER_AGENT =
             "Mozilla/5.0 (Linux; Android 15; SM-S918N) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36"
 
+        private val CATEGORY_LABELS = mapOf(
+            "society" to "사회",
+            "politics" to "정치",
+            "economy" to "경제",
+            "tech" to "테크",
+            "science" to "과학",
+            "global" to "국제",
+            "culture" to "문화·스포츠",
+            "arca" to "아카라이브",
+            "reddit" to "레딧",
+            "tech_comm" to "테크커뮤",
+            "kr_comm" to "국내커뮤"
+        )
+
         private val TAG_RE = Regex("<[^>]+>")
         private val WHITESPACE_RE = Regex("\\s+")
         private val IMG_SRC_RE = Regex("""<img[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
         private val IMAGE_EXT_RE = Regex("""\.(jpe?g|png|webp)(\?|$)""", RegexOption.IGNORE_CASE)
         private val YONHAP_BYLINE_RE = Regex("""^\([^)]*연합뉴스\)\s*[^=]{0,30}=\s*""")
-        private val BREAKING_RE = Regex(
-            """(\[속보]|\[긴급]|\[1보]|\[2보]|\[종합]|\bbreaking\b|\blive updates?\b|\burgent\b)""",
-            RegexOption.IGNORE_CASE
-        )
+        private val BREAKING_RE = Regex("""(\[속보]|\[긴급]|\[1보]|\[2보]|\[종합]|\bbreaking\b|\blive updates?\b|\burgent\b)""", RegexOption.IGNORE_CASE)
         private val NON_WORD_RE = Regex("""[\W_]+""")
         private val TOKEN_RE = Regex("""[가-힣]{2,}|[A-Za-z][A-Za-z0-9]{1,}""")
         private val KO_ONLY_RE = Regex("""^[가-힣]+$""")
+        private val HAS_KO_RE = Regex("""[가-힣]""")
+        private val ARCA_META_RE = Regex("""^(\d+시간전|\d+분전|\d{2}:\d{2})""")
+        private val TRAILING_COMMENT_RE = Regex("""\s*\[(\d+)]\s*$""")
+        private val CLIEN_TIME_SUFFIX_RE = Regex("""\s+\d{2}:\d{2}\s+.*$""")
+        private val CLIEN_DATE_SUFFIX_RE = Regex("""\s+\d{2}-\d{2}\s+.*$""")
+        private val LEADING_DIGITS_RE = Regex("""^\d{1,3}\s+""")
+        private val TRAILING_DIGITS_RE = Regex("""(?:\s+\d{1,4})+\s*$""")
 
         private val DATE_PATTERNS = listOf(
             "EEE, dd MMM yyyy HH:mm:ss Z",
@@ -1031,7 +1410,8 @@ class NewsEngine(context: Context) {
             "주요", "가운데", "측은", "밝혔다", "전했다", "말했다", "보였다", "나타났다", "알려졌다",
             "주장", "논란", "가능성", "예정", "계획", "진행", "시작", "종료", "결과", "상황", "문제",
             "세계", "글로벌", "국제", "국내", "정부", "당국", "관계자", "전문가", "현지", "시간",
-            "이상", "이하", "1보", "2보", "3보", "단독", "영상", "포토", "그래픽", "인터뷰"
+            "이상", "이하", "1보", "2보", "3보", "단독", "영상", "포토", "그래픽", "인터뷰", "근황",
+            "사람", "진짜", "그냥", "이유", "정도", "생각", "이야기", "게시물", "댓글", "추천"
         )
 
         private val EN_STOPWORDS = setOf(
@@ -1040,23 +1420,47 @@ class NewsEngine(context: Context) {
             "live", "updates", "update", "breaking", "news", "world", "report", "reports",
             "more", "than", "some", "their", "they", "them", "been", "were", "being", "amid",
             "could", "would", "should", "against", "between", "under", "first", "year",
-            "years", "month", "week", "today", "officials", "leaders", "new", "top", "big"
+            "years", "month", "week", "today", "officials", "leaders", "new", "top", "big",
+            "show", "hn", "ask", "reddit", "thread"
         )
 
-        private val FEEDS = listOf(
-            FeedSpec("yonhap_all", "연합뉴스", "https://www.yna.co.kr/rss/news.xml", "ko", "kr", "kr", 16, 1.25, "#C81E2B"),
-            FeedSpec("yonhap_intl", "연합뉴스 국제", "https://www.yna.co.kr/rss/international.xml", "ko", "global", "global", 14, 1.2, "#1F6FEB"),
-            FeedSpec("yonhap_econ", "연합뉴스 경제", "https://www.yna.co.kr/rss/economy.xml", "ko", "kr", "economy", 10, 1.1, "#0E9F6E"),
-            FeedSpec("sbs_news", "SBS 뉴스", "https://news.sbs.co.kr/news/SectionRssFeed.do?sectionId=01&plink=RSSREADER", "ko", "kr", "kr", 12, 1.15, "#2563EB"),
-            FeedSpec("sbs_intl", "SBS 국제", "https://news.sbs.co.kr/news/SectionRssFeed.do?sectionId=07&plink=RSSREADER", "ko", "global", "global", 10, 1.15, "#0284C7"),
-            FeedSpec("sbs_econ", "SBS 경제", "https://news.sbs.co.kr/news/SectionRssFeed.do?sectionId=02&plink=RSSREADER", "ko", "kr", "economy", 10, 1.05, "#059669"),
-            FeedSpec("nyt_world", "NYT World", "https://rss.nytimes.com/services/xml/rss/nyt/World.xml", "en", "global", "global", 12, 1.35, "#D97706"),
-            FeedSpec("bbc_world", "BBC World", "https://feeds.bbci.co.uk/news/world/rss.xml", "en", "global", "global", 12, 1.35, "#B91C1C"),
-            FeedSpec("bbc_tech", "BBC Tech", "https://feeds.bbci.co.uk/news/technology/rss.xml", "en", "global", "economy", 8, 1.1, "#0D9488"),
-            FeedSpec("guardian_world", "The Guardian", "https://www.theguardian.com/world/rss", "en", "global", "global", 10, 1.2, "#1D4ED8"),
-            FeedSpec("france24", "France 24", "https://www.france24.com/en/rss", "en", "global", "global", 8, 1.1, "#0369A1"),
-            FeedSpec("cnbc_world", "CNBC World", "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100727362", "en", "global", "economy", 10, 1.2, "#CA8A04"),
-            FeedSpec("aljazeera", "Al Jazeera", "https://www.aljazeera.com/xml/rss/all.xml", "en", "global", "global", 9, 1.15, "#B45309")
+        private val GEEKNEWS_FEED = FeedSpec(
+            "geeknews", "GeekNews", "https://news.hada.io/rss/news",
+            "ko", "kr", "tech_comm", 14, 1.25, "#0EA5E9"
+        )
+
+        private val NEWS_FEEDS = listOf(
+            FeedSpec("yna_all", "연합뉴스", "https://www.yna.co.kr/rss/news.xml", "ko", "kr", "society", 24, 1.25, "#C81E2B"),
+            FeedSpec("hani_all", "한겨레", "https://www.hani.co.kr/rss/", "ko", "kr", "society", 14, 1.1, "#0F766E"),
+            FeedSpec("yna_soc", "연합뉴스 사회", "https://www.yna.co.kr/rss/society.xml", "ko", "kr", "society", 14, 1.15, "#DC2626"),
+            FeedSpec("sbs_soc", "SBS 사회", "https://news.sbs.co.kr/news/SectionRssFeed.do?sectionId=03&plink=RSSREADER", "ko", "kr", "society", 10, 1.1, "#2563EB"),
+            FeedSpec("hani_soc", "한겨레 사회", "https://www.hani.co.kr/rss/society/", "ko", "kr", "society", 8, 1.05, "#0D9488"),
+            FeedSpec("yna_pol", "연합뉴스 정치", "https://www.yna.co.kr/rss/politics.xml", "ko", "kr", "politics", 12, 1.15, "#4F46E5"),
+            FeedSpec("sbs_pol", "SBS 정치", "https://news.sbs.co.kr/news/SectionRssFeed.do?sectionId=01&plink=RSSREADER", "ko", "kr", "politics", 10, 1.1, "#1D4ED8"),
+            FeedSpec("yna_eco", "연합뉴스 경제", "https://www.yna.co.kr/rss/economy.xml", "ko", "kr", "economy", 12, 1.15, "#0E9F6E"),
+            FeedSpec("sbs_eco", "SBS 경제", "https://news.sbs.co.kr/news/SectionRssFeed.do?sectionId=02&plink=RSSREADER", "ko", "kr", "economy", 9, 1.05, "#059669"),
+            FeedSpec("mk_eco", "매일경제", "https://www.mk.co.kr/rss/30100041/", "ko", "kr", "economy", 10, 1.1, "#D97706"),
+            FeedSpec("cnbc_world", "CNBC World", "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100727362", "en", "global", "economy", 9, 1.2, "#CA8A04"),
+            FeedSpec("etnews", "전자신문", "https://rss.etnews.com/Section901.xml", "ko", "kr", "tech", 12, 1.15, "#0284C7"),
+            FeedSpec("bbc_tech", "BBC Tech", "https://feeds.bbci.co.uk/news/technology/rss.xml", "en", "global", "tech", 8, 1.2, "#0891B2"),
+            FeedSpec("nyt_tech", "NYT Tech", "https://rss.nytimes.com/services/xml/rss/nyt/Technology.xml", "en", "global", "tech", 8, 1.25, "#2563EB"),
+            FeedSpec("verge", "The Verge", "https://www.theverge.com/rss/index.xml", "en", "global", "tech", 7, 1.15, "#E11D48"),
+            FeedSpec("ars", "Ars Technica", "https://feeds.arstechnica.com/arstechnica/index", "en", "global", "tech", 7, 1.15, "#EA580C"),
+            FeedSpec("hani_sci", "한겨레 과학", "https://www.hani.co.kr/rss/science/", "ko", "kr", "science", 10, 1.15, "#0D9488"),
+            FeedSpec("bbc_sci", "BBC Science", "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml", "en", "global", "science", 9, 1.25, "#10B981"),
+            FeedSpec("nyt_sci", "NYT Science", "https://rss.nytimes.com/services/xml/rss/nyt/Science.xml", "en", "global", "science", 8, 1.25, "#059669"),
+            FeedSpec("scidaily", "ScienceDaily", "https://www.sciencedaily.com/rss/top/science.xml", "en", "global", "science", 8, 1.1, "#14B8A6"),
+            FeedSpec("yna_intl", "연합뉴스 국제", "https://www.yna.co.kr/rss/international.xml", "ko", "global", "global", 12, 1.25, "#1F6FEB"),
+            FeedSpec("sbs_intl", "SBS 국제", "https://news.sbs.co.kr/news/SectionRssFeed.do?sectionId=07&plink=RSSREADER", "ko", "global", "global", 8, 1.15, "#0284C7"),
+            FeedSpec("nyt_world", "NYT World", "https://rss.nytimes.com/services/xml/rss/nyt/World.xml", "en", "global", "global", 10, 1.35, "#D97706"),
+            FeedSpec("bbc_world", "BBC World", "https://feeds.bbci.co.uk/news/world/rss.xml", "en", "global", "global", 10, 1.35, "#B91C1C"),
+            FeedSpec("guardian", "The Guardian", "https://www.theguardian.com/world/rss", "en", "global", "global", 8, 1.2, "#1D4ED8"),
+            FeedSpec("france24", "France 24", "https://www.france24.com/en/rss", "en", "global", "global", 7, 1.1, "#0369A1"),
+            FeedSpec("aljazeera", "Al Jazeera", "https://www.aljazeera.com/xml/rss/all.xml", "en", "global", "global", 7, 1.15, "#B45309"),
+            FeedSpec("yna_cul", "연합뉴스 문화", "https://www.yna.co.kr/rss/culture.xml", "ko", "kr", "culture", 10, 1.05, "#DB2777"),
+            FeedSpec("yna_spo", "연합뉴스 스포츠", "https://www.yna.co.kr/rss/sports.xml", "ko", "kr", "culture", 10, 1.05, "#EA580C"),
+            FeedSpec("sbs_cul", "SBS 문화", "https://news.sbs.co.kr/news/SectionRssFeed.do?sectionId=08&plink=RSSREADER", "ko", "kr", "culture", 8, 1.0, "#E11D48"),
+            FeedSpec("sbs_spo", "SBS 스포츠", "https://news.sbs.co.kr/news/SectionRssFeed.do?sectionId=09&plink=RSSREADER", "ko", "kr", "culture", 8, 1.0, "#F97316")
         )
     }
 }

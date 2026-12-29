@@ -111,7 +111,11 @@ class LocalHttpServer(
     ) {
         when {
             method == "GET" && path == "/api/news" -> {
-                val mode = if (query["mode"] == "live") "live" else "major"
+                val mode = when (query["mode"]) {
+                    "live" -> "live"
+                    "community" -> "community"
+                    else -> "major"
+                }
                 val category = query["category"] ?: "all"
                 val dedup = query["dedup"] !in setOf("0", "false", "off")
                 val includeRaw = query["raw"] in setOf("1", "true")
@@ -119,7 +123,11 @@ class LocalHttpServer(
             }
             method == "POST" && path == "/api/refresh" -> {
                 engine.refresh()
-                val mode = if (query["mode"] == "live") "live" else "major"
+                val mode = when (query["mode"]) {
+                    "live" -> "live"
+                    "community" -> "community"
+                    else -> "major"
+                }
                 val category = query["category"] ?: "all"
                 val dedup = query["dedup"] !in setOf("0", "false", "off")
                 val includeRaw = query["raw"] in setOf("1", "true")
