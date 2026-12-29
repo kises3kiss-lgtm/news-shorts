@@ -28,9 +28,20 @@
     interval: "newsshorts_interval_sec",
     autoplay: "newsshorts_autoplay",
     dedup: "newsshorts_reduce_dup",
+    incomingMode: "newsshorts_incoming_mode",
     bookmarks: "newsshorts_bookmarks_v1",
     preferences: "newsshorts_preferences_v1",
   };
+
+  function loadIncomingMode() {
+    try {
+      const v = localStorage.getItem(STORAGE_KEYS.incomingMode);
+      if (v === "banner" || v === "append") return v;
+    } catch {
+      // ignore
+    }
+    return "append"; // Default: playlist-style auto-append to back of queue
+  }
 
   function emptyPreferences() {
     return {
@@ -89,6 +100,7 @@
     newsCategory: "all",
     commCategory: "all",
     reduceDuplicates: loadBool(STORAGE_KEYS.dedup, true),
+    incomingMode: loadIncomingMode(), // "append" (default) | "banner"
     collapsedCount: 0,
     rawNews: [],
     rawCommunity: [],
@@ -150,6 +162,8 @@
     interestStats: document.getElementById("interest-stats"),
     interestsBody: document.getElementById("interests-body"),
     btnResetInterests: document.getElementById("btn-reset-interests"),
+    optIncomingAppend: document.getElementById("opt-incoming-append"),
+    optIncomingBanner: document.getElementById("opt-incoming-banner"),
     relatedDrawer: document.getElementById("related-drawer"),
     relatedList: document.getElementById("related-list"),
   };
@@ -1010,7 +1024,88 @@
     }
   }
 
-  async function fetchNews(forceRefresh = false, markIncomingNew = false) {
+  function syncIncomingModeUi() {
+    const isAppend = state.incomingMode === "append";
+    if (dom.optIncomingAppend) {
+      dom.optIncomingAppend.classList.toggle("active", isAppend);
+      dom.optIncomingAppend.setAttribute("aria-checked", String(isAppend));
+    }
+    if (dom.optIncomingBanner) {
+      dom.optIncomingBanner.classList.toggle("active", !isAppend);
+      dom.optIncomingBanner.setAttribute("aria-checked", String(!isAppend));
+    }
+    if (isAppend) {
+      dom.newBanner.classList.add("hidden");
+    }
+  }
+
+  function setIncomingMode(nextMode) {
+    if (nextMode !== "append" && nextMode !== "banner") return;
+    if (nextMode === state.incomingMode) return;
+    state.incomingMode = nextMode;
+    try {
+      localStorage.setItem(STORAGE_KEYS.incomingMode, nextMode);
+    } catch {
+      // ignore
+    }
+    syncIncomingModeUi();
+    showToast(
+      nextMode === "append"
+        ? "새 뉴스를 재생목록 뒤에 자동 추가합니다"
+        : "새 뉴스 도착 시 상단 알림 배너로 표시합니다"
+    );
+  }
+
+  function appendFreshToQueue(freshCandidates) {
+    if (!freshCandidates || !freshCandidates.length) return 0;
+    const cat = activeCategory();
+    const existingIds = new Set(state.items.map((x) => x.id));
+    const existingTopics = new Set(state.items.map((x) => x.topicKey || x.id));
+
+    const toAppend = [];
+    for (const rawItem of freshCandidates) {
+      if (cat !== "all" && rawItem.category !== cat) continue;
+      if (existingIds.has(rawItem.id)) continue;
+      const tk = rawItem.topicKey || rawItem.id;
+      if (state.reduceDuplicates && existingTopics.has(tk)) continue;
+
+      const enriched = { ...rawItem };
+      enriched.interestScore = scoreArticleLocal(enriched);
+      enriched.reaction = state.preferences.reactions?.[enriched.id] || null;
+      existingIds.add(enriched.id);
+      existingTopics.add(tk);
+      state.newlyAddedIds.add(enriched.id);
+      toAppend.push(enriched);
+    }
+
+    if (!toAppend.length) return 0;
+
+    // Sort newly queued items chronologically so playlist plays them in natural order
+    toAppend.sort((a, b) => (a.publishedAt || 0) - (b.publishedAt || 0));
+
+    const startIdx = state.items.length;
+    const frag = document.createDocumentFragment();
+    toAppend.forEach((item, offset) => {
+      const idx = startIdx + offset;
+      state.items.push(item);
+      const slideEl = renderSlideCard(item, idx);
+      frag.appendChild(slideEl);
+    });
+    dom.feed.appendChild(frag);
+
+    if (slideObserver) {
+      for (let i = startIdx; i < state.items.length; i++) {
+        const el = dom.feed.querySelector(`.news-slide[data-index="${i}"]`);
+        if (el) slideObserver.observe(el);
+      }
+    }
+
+    const total = state.items.length;
+    dom.slideCounter.textContent = `${String(state.activeIndex + 1).padStart(2, "0")} / ${String(total).padStart(2, "0")}`;
+    return toAppend.length;
+  }
+
+  async function fetchNews(forceRefresh = false, markIncomingNew = false, forceRebuild = false) {
     dom.btnRefresh.classList.add("spinning");
     try {
       const url = buildApiUrl(forceRefresh ? "/api/refresh" : "/api/news");
@@ -1021,20 +1116,33 @@
       const nextComm = Array.isArray(data.rawCommunity) ? data.rawCommunity : [];
       const allIncoming = [...nextNews, ...nextComm];
 
-      if (markIncomingNew && state.knownIds.size > 0) {
-        state.newlyAddedIds.clear();
-        allIncoming.forEach((it) => {
-          if (!state.knownIds.has(it.id)) state.newlyAddedIds.add(it.id);
-        });
-      } else {
-        state.newlyAddedIds.clear();
-      }
+      const freshAll = allIncoming.filter((it) => !state.knownIds.has(it.id));
+      const targetList = state.mode === "community" ? nextComm : nextNews;
+      const freshInMode = targetList.filter((it) => !state.knownIds.has(it.id));
       allIncoming.forEach((it) => state.knownIds.add(it.id));
 
       state.rawNews = nextNews;
       state.rawCommunity = nextComm;
       state.updatedAt = data.updatedAt || Math.floor(Date.now() / 1000);
       dom.newBanner.classList.add("hidden");
+
+      // In playlist-append mode during manual refresh, append newly arrived items to the back without interrupting playback
+      if (forceRefresh && !forceRebuild && state.incomingMode === "append" && state.items.length > 0) {
+        const added = appendFreshToQueue(freshInMode);
+        if (added > 0) {
+          showToast(`새 소식 +${added}건 재생목록 뒤에 추가됨`);
+        } else {
+          showToast("새로운 소식이 없습니다 (최신 상태)");
+        }
+        return;
+      }
+
+      if (markIncomingNew && freshAll.length > 0) {
+        state.newlyAddedIds.clear();
+        freshAll.forEach((it) => state.newlyAddedIds.add(it.id));
+      } else {
+        state.newlyAddedIds.clear();
+      }
       computeViewFromRaw();
 
       if (forceRefresh) {
@@ -1066,20 +1174,23 @@
       const fresh = targetList.filter((it) => !state.knownIds.has(it.id));
       if (!fresh.length) return;
 
-      if (state.mode === "live" && state.activeIndex === 0 && !state.openDrawer) {
-        fresh.forEach((it) => {
-          state.knownIds.add(it.id);
-          state.newlyAddedIds.add(it.id);
-        });
+      // Default mode: append newly arrived items silently to the back of the playlist queue
+      if (state.incomingMode === "append") {
+        [...nextNews, ...nextComm].forEach((it) => state.knownIds.add(it.id));
         state.rawNews = nextNews;
         state.rawCommunity = nextComm;
-        computeViewFromRaw();
-        showToast(`실시간 새 뉴스 +${fresh.length}건 추가됨`);
-      } else {
-        const label = state.mode === "community" ? "커뮤니티 새 이슈" : "실시간 새 뉴스";
-        dom.newBanner.textContent = `${label} +${fresh.length}건 도착 · 보기`;
-        dom.newBanner.classList.remove("hidden");
+        const added = appendFreshToQueue(fresh);
+        if (added > 0) {
+          const label = state.mode === "community" ? "새 이슈" : "새 뉴스";
+          showToast(`${label} +${added}건 재생목록 뒤에 추가됨`);
+        }
+        return;
       }
+
+      // Optional banner mode: show clickable top banner
+      const label = state.mode === "community" ? "커뮤니티 새 이슈" : "실시간 새 뉴스";
+      dom.newBanner.textContent = `${label} +${fresh.length}건 도착 · 보기`;
+      dom.newBanner.classList.remove("hidden");
     } catch {
       // silent background check
     }
@@ -1200,8 +1311,8 @@
     dom.tabLive.addEventListener("click", () => switchMode("live"));
     dom.tabCommunity.addEventListener("click", () => switchMode("community"));
 
-    dom.btnRefresh.addEventListener("click", () => fetchNews(true, true));
-    dom.newBanner.addEventListener("click", () => fetchNews(false, true));
+    dom.btnRefresh.addEventListener("click", () => fetchNews(true, true, false));
+    dom.newBanner.addEventListener("click", () => fetchNews(false, true, true));
     dom.btnAutoplay.addEventListener("click", () => setAutoplay(!state.autoplay));
     dom.btnInterval.addEventListener("click", cycleInterval);
     dom.btnLike.addEventListener("click", () => sendReaction("like"));
@@ -1212,6 +1323,12 @@
     dom.btnBookmarks.addEventListener("click", () => openDrawer("bookmarks"));
     dom.btnInterests.addEventListener("click", () => openDrawer("interests"));
     dom.btnResetInterests.addEventListener("click", resetInterests);
+    if (dom.optIncomingAppend) {
+      dom.optIncomingAppend.addEventListener("click", () => setIncomingMode("append"));
+    }
+    if (dom.optIncomingBanner) {
+      dom.optIncomingBanner.addEventListener("click", () => setIncomingMode("banner"));
+    }
     document.querySelectorAll("[data-close-drawer]").forEach((el) => {
       el.addEventListener("click", closeAllDrawers);
     });
@@ -1281,6 +1398,7 @@
 
   async function init() {
     updateBadges();
+    syncIncomingModeUi();
     renderCategoryStrip();
     bindEvents();
     await fetchServerPreferences();

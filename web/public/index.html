@@ -189,17 +189,17 @@
         </div>
       </div>
 
-      <!-- Interest Tracking Drawer -->
-      <div id="interests-drawer" class="drawer hidden" role="dialog" aria-modal="true" aria-label="내 관심사 트래킹">
+      <!-- Settings & Interest Tracking Drawer -->
+      <div id="interests-drawer" class="drawer hidden" role="dialog" aria-modal="true" aria-label="설정 및 관심사 트래킹">
         <div class="drawer-backdrop" data-close-drawer="interests"></div>
         <div class="drawer-sheet">
           <div class="drawer-header">
             <div>
-              <h2>내 관심사 트래킹</h2>
+              <h2>설정 · 내 관심사</h2>
               <p id="interest-stats" class="drawer-sub">좋아요 0건 · 덜보기 0건</p>
             </div>
             <div class="drawer-header-actions">
-              <button id="btn-reset-interests" class="text-danger-btn" type="button">초기화</button>
+              <button id="btn-reset-interests" class="text-danger-btn" type="button">관심사 초기화</button>
               <button class="icon-btn" type="button" data-close-drawer="interests" aria-label="닫기">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                   <line x1="18" y1="6" x2="6" y2="18" />
@@ -208,7 +208,21 @@
               </button>
             </div>
           </div>
-          <div id="interests-body" class="drawer-list"></div>
+          <div class="drawer-list">
+            <div class="setting-block">
+              <div class="setting-title">새 뉴스 추가 방식</div>
+              <p class="setting-desc">실시간으로 새 뉴스가 들어올 때 어떻게 반영할지 선택합니다.</p>
+              <div class="setting-segment" role="radiogroup" aria-label="새 뉴스 추가 방식">
+                <button id="opt-incoming-append" class="seg-btn active" data-incoming-mode="append" type="button" role="radio" aria-checked="true">
+                  재생목록 뒤에 자동 추가
+                </button>
+                <button id="opt-incoming-banner" class="seg-btn" data-incoming-mode="banner" type="button" role="radio" aria-checked="false">
+                  상단 알림 배너
+                </button>
+              </div>
+            </div>
+            <div id="interests-body" class="interests-body"></div>
+          </div>
         </div>
       </div>
 

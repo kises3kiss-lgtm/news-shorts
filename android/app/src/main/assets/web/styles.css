@@ -932,6 +932,64 @@ body {
   line-height: 1.65;
 }
 
+/* Settings Block inside Drawer */
+.setting-block {
+  padding: 12px 13px;
+  border-radius: 13px;
+  background: rgba(245, 244, 240, 0.05);
+  border: 1px solid rgba(245, 244, 240, 0.09);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.setting-title {
+  font-size: 13px;
+  font-weight: 800;
+  color: var(--text-primary);
+}
+
+.setting-desc {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+.setting-segment {
+  margin-top: 4px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding: 4px;
+  border-radius: 10px;
+  background: rgba(9, 10, 12, 0.55);
+  border: 1px solid rgba(245, 244, 240, 0.08);
+}
+
+.seg-btn {
+  padding: 8px 8px;
+  border-radius: 7px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  cursor: pointer;
+  transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+.seg-btn.active {
+  background: var(--text-primary);
+  color: var(--bg-ink);
+}
+
+.interests-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
 /* Interest Profile Sections */
 .interest-section {
   display: flex;
