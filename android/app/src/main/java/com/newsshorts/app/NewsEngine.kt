@@ -367,7 +367,14 @@ class NewsEngine(context: Context) {
             isRef = refreshing
         }
 
-        val basePool = if (mode == "community") commCopy else newsCopy
+        val dislikedIds: Set<String>
+        val dislikedTopicKeys: Set<String>
+        synchronized(prefsLock) {
+            dislikedIds = reactions.filterValues { it == "dislike" }.keys.toHashSet()
+            dislikedTopicKeys = dislikedTopics.keys.toHashSet()
+        }
+
+        val basePool = (if (mode == "community") commCopy else newsCopy).filter { !dislikedIds.contains(it.id) }
         var pool = if (category == "all") basePool else basePool.filter { it.category == category }
 
         var collapsedCount = 0
@@ -403,33 +410,58 @@ class NewsEngine(context: Context) {
                     item.sourceWeight * 1.4 +
                     (if (item.image.isNotEmpty()) 0.8 else 0.0) +
                     recencyDecay * 4.5 +
-                    iScore * 0.65
+                    iScore * 1.1
             )
         }
 
+        fun isDemoted(it: NewsArticle): Boolean =
+            (it.topicKey.isNotEmpty() && dislikedTopicKeys.contains(it.topicKey)) || it.interestScore <= -2.0
+
+        fun interleaveByLang(list: List<NewsArticle>, koPerEn: Int): List<NewsArticle> {
+            val kr = list.filter { it.lang == "ko" }
+            val en = list.filter { it.lang == "en" }
+            val mixed = mutableListOf<NewsArticle>()
+            var i = 0
+            var j = 0
+            while (i < kr.size || j < en.size) {
+                var c = 0
+                while (c < koPerEn && i < kr.size) {
+                    mixed.add(kr[i++])
+                    c++
+                }
+                if (j < en.size) mixed.add(en[j++])
+            }
+            return mixed
+        }
+
+        val normal = pool.filter { !isDemoted(it) }
+        val demoted = pool.filter { isDemoted(it) }
+
         val finalList: List<NewsArticle> = when (mode) {
-            "live" -> pool.sortedWith(
-                compareByDescending<NewsArticle> { if (it.interestScore <= -5.0) 0 else 1 }
-                    .thenByDescending { it.publishedAt }
-            )
-            "community" -> pool.sortedWith(
-                compareByDescending<NewsArticle> { if (it.interestScore <= -5.0) 0 else 1 }
-                    .thenByDescending { it.majorScore }
-            )
+            "live" -> {
+                normal.sortedByDescending { it.publishedAt } +
+                    demoted.sortedWith(
+                        compareByDescending<NewsArticle> { it.interestScore }
+                            .thenByDescending { it.publishedAt }
+                    )
+            }
+            "community" -> {
+                val nSorted = normal.sortedByDescending { it.majorScore }
+                val dSorted = demoted.sortedWith(
+                    compareByDescending<NewsArticle> { it.interestScore }
+                        .thenByDescending { it.majorScore }
+                )
+                if (category == "all") interleaveByLang(nSorted, 2) + interleaveByLang(dSorted, 2)
+                else nSorted + dSorted
+            }
             else -> {
-                val ranked = pool.sortedByDescending { it.majorScore }
-                if (category == "all") {
-                    val kr = ranked.filter { it.lang == "ko" }
-                    val en = ranked.filter { it.lang == "en" }
-                    val mixed = mutableListOf<NewsArticle>()
-                    var i = 0
-                    var j = 0
-                    while (i < kr.size || j < en.size) {
-                        if (i < kr.size) mixed.add(kr[i++])
-                        if (j < en.size) mixed.add(en[j++])
-                    }
-                    mixed
-                } else ranked
+                val nSorted = normal.sortedByDescending { it.majorScore }
+                val dSorted = demoted.sortedWith(
+                    compareByDescending<NewsArticle> { it.interestScore }
+                        .thenByDescending { it.majorScore }
+                )
+                if (category == "all") interleaveByLang(nSorted, 1) + interleaveByLang(dSorted, 1)
+                else nSorted + dSorted
             }
         }
 

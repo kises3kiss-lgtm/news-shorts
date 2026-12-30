@@ -119,6 +119,7 @@
     showOriginalIds: new Set(),
     bookmarks: loadBookmarks(),
     preferences: loadLocalPreferences(),
+    interestsDirty: false,
     toastTimer: null,
   };
 
@@ -162,6 +163,7 @@
     interestStats: document.getElementById("interest-stats"),
     interestsBody: document.getElementById("interests-body"),
     btnResetInterests: document.getElementById("btn-reset-interests"),
+    btnApplyInterests: document.getElementById("btn-apply-interests"),
     optIncomingAppend: document.getElementById("opt-incoming-append"),
     optIncomingBanner: document.getElementById("opt-incoming-banner"),
     relatedDrawer: document.getElementById("related-drawer"),
@@ -312,6 +314,16 @@
     }
   }
 
+  function isArticleDisliked(item) {
+    return Boolean(item && state.preferences.reactions?.[item.id] === "dislike");
+  }
+
+  function isTopicDemoted(item) {
+    if (!item) return false;
+    if (item.topicKey && state.preferences.dislikedTopics?.[item.topicKey]) return true;
+    return (item.interestScore || 0) <= -2.0;
+  }
+
   function scoreArticleLocal(item) {
     const prefs = state.preferences;
     let score = 0;
@@ -323,9 +335,23 @@
     return Math.round(score * 100) / 100;
   }
 
+  function interleaveByLang(list, koPerEn = 1) {
+    const kr = list.filter((x) => x.lang === "ko");
+    const en = list.filter((x) => x.lang === "en");
+    const mixed = [];
+    let i = 0;
+    let j = 0;
+    while (i < kr.length || j < en.length) {
+      for (let c = 0; c < koPerEn && i < kr.length; c++) mixed.push(kr[i++]);
+      if (j < en.length) mixed.push(en[j++]);
+    }
+    return mixed;
+  }
+
   function computeViewFromRaw() {
     const base = state.mode === "community" ? state.rawCommunity : state.rawNews;
-    const sourcePool = base.map((x) => ({ ...x }));
+    // Exclude articles the user explicitly pressed "덜보기" on; similar topics stay eligible (demoted, not blocked)
+    const sourcePool = base.filter((x) => !isArticleDisliked(x)).map((x) => ({ ...x }));
     const cat = activeCategory();
 
     let pool = cat === "all" ? sourcePool : sourcePool.filter((x) => x.category === cat);
@@ -362,52 +388,31 @@
         (item.sourceWeight || 1.0) * 1.4 +
         (item.image ? 0.8 : 0) +
         recencyDecay * 4.5 +
-        interestScore * 0.65;
+        interestScore * 1.1;
     }
 
+    const normal = pool.filter((x) => !isTopicDemoted(x));
+    const demoted = pool.filter((x) => isTopicDemoted(x));
+
     if (state.mode === "live") {
-      // Strictly newest-first across ALL real-time updating news
-      pool.sort((a, b) => {
-        const aDem = a.interestScore <= -5.0 ? 0 : 1;
-        const bDem = b.interestScore <= -5.0 ? 0 : 1;
-        if (aDem !== bDem) return bDem - aDem;
-        return (b.publishedAt || 0) - (a.publishedAt || 0);
-      });
+      // Strictly newest-first for normal articles; disliked topics/keywords pushed to back
+      normal.sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
+      demoted.sort((a, b) => (b.interestScore - a.interestScore) || ((b.publishedAt || 0) - (a.publishedAt || 0)));
+      pool = [...normal, ...demoted];
     } else if (state.mode === "community") {
-      pool.sort((a, b) => {
-        const aDem = a.interestScore <= -5.0 ? 0 : 1;
-        const bDem = b.interestScore <= -5.0 ? 0 : 1;
-        if (aDem !== bDem) return bDem - aDem;
-        return b.majorScore - a.majorScore;
-      });
-      if (cat === "all") {
-        // Interleave Korean communities & Global communities (HN/Reddit) cleanly
-        const kr = pool.filter((x) => x.lang === "ko");
-        const en = pool.filter((x) => x.lang === "en");
-        const mixed = [];
-        let i = 0;
-        let j = 0;
-        while (i < kr.length || j < en.length) {
-          if (i < kr.length) mixed.push(kr[i++]);
-          if (i < kr.length) mixed.push(kr[i++]);
-          if (j < en.length) mixed.push(en[j++]);
-        }
-        pool = mixed;
-      }
+      normal.sort((a, b) => b.majorScore - a.majorScore);
+      demoted.sort((a, b) => (b.interestScore - a.interestScore) || (b.majorScore - a.majorScore));
+      pool =
+        cat === "all"
+          ? [...interleaveByLang(normal, 2), ...interleaveByLang(demoted, 2)]
+          : [...normal, ...demoted];
     } else {
-      pool.sort((a, b) => b.majorScore - a.majorScore);
-      if (cat === "all") {
-        const kr = pool.filter((x) => x.lang === "ko");
-        const en = pool.filter((x) => x.lang === "en");
-        const mixed = [];
-        let i = 0;
-        let j = 0;
-        while (i < kr.length || j < en.length) {
-          if (i < kr.length) mixed.push(kr[i++]);
-          if (j < en.length) mixed.push(en[j++]);
-        }
-        pool = mixed;
-      }
+      normal.sort((a, b) => b.majorScore - a.majorScore);
+      demoted.sort((a, b) => (b.interestScore - a.interestScore) || (b.majorScore - a.majorScore));
+      pool =
+        cat === "all"
+          ? [...interleaveByLang(normal, 1), ...interleaveByLang(demoted, 1)]
+          : [...normal, ...demoted];
     }
 
     state.items = pool;
@@ -744,6 +749,40 @@
     showToast(`자동넘기기 간격: ${nextSec}초`);
   }
 
+  function removeSlideById(articleId) {
+    const idx = state.items.findIndex((x) => x.id === articleId);
+    if (idx < 0) return;
+
+    state.items.splice(idx, 1);
+    const allSlides = Array.from(dom.feed.querySelectorAll(".news-slide"));
+    const targetEl = allSlides.find((el) => el.dataset.id === articleId);
+    if (targetEl) {
+      if (slideObserver) slideObserver.unobserve(targetEl);
+      targetEl.remove();
+    }
+
+    if (!state.items.length) {
+      renderFeed(true);
+      return;
+    }
+
+    const remaining = dom.feed.querySelectorAll(".news-slide");
+    remaining.forEach((el, newIdx) => {
+      el.dataset.index = String(newIdx);
+      const clusterBtn = el.querySelector(".cluster-btn");
+      if (clusterBtn) clusterBtn.dataset.clusterIndex = String(newIdx);
+    });
+
+    const nextIdx =
+      idx < state.activeIndex
+        ? Math.max(0, state.activeIndex - 1)
+        : Math.min(state.activeIndex, state.items.length - 1);
+
+    const nextSlide = remaining[nextIdx];
+    if (nextSlide) nextSlide.scrollIntoView({ behavior: "instant", block: "start" });
+    onActiveIndexChanged(nextIdx);
+  }
+
   function sendReaction(targetReaction) {
     const item = state.items[state.activeIndex];
     if (!item) return;
@@ -773,8 +812,9 @@
       const kwPreview = (item.keywords || []).slice(0, 2).map((k) => `#${k}`).join(" ");
       showToast(kwPreview ? `관심사에 반영됨 (${kwPreview})` : "좋아요 · 관심사에 반영됨");
     } else if (nextReaction === "dislike") {
-      showToast("유사 주제 노출을 줄입니다 · 다음으로 이동");
-      setTimeout(() => goToIndex(state.activeIndex + 1), 320);
+      const dislikedId = item.id;
+      showToast("이 기사는 숨기고 유사 주제는 후순위로 미룹니다");
+      setTimeout(() => removeSlideById(dislikedId), 180);
     } else {
       showToast("관심사 표시를 취소했습니다");
     }
@@ -848,12 +888,32 @@
   }
 
   function closeAllDrawers() {
+    const wasInterests = state.openDrawer === "interests";
     state.openDrawer = null;
     dom.bookmarksDrawer.classList.add("hidden");
     dom.interestsDrawer.classList.add("hidden");
     dom.relatedDrawer.classList.add("hidden");
+
+    if (wasInterests && state.interestsDirty) {
+      state.interestsDirty = false;
+      if (state.rawNews.length || state.rawCommunity.length) {
+        computeViewFromRaw();
+        showToast("수정된 관심사를 피드에 반영했습니다");
+      }
+      return;
+    }
+
     const activeSlide = dom.feed.querySelector(".news-slide.is-active");
     if (activeSlide) activeSlide.classList.toggle("is-paused", !isEffectivelyRunning());
+  }
+
+  function applyInterestsToFeed() {
+    state.interestsDirty = false;
+    closeAllDrawers();
+    if (state.rawNews.length || state.rawCommunity.length) {
+      computeViewFromRaw();
+      showToast("내 관심사 기준으로 피드를 전체 재정렬했습니다");
+    }
   }
 
   function openRelatedDrawer(item) {
@@ -914,7 +974,7 @@
     const reactions = Object.values(state.preferences.reactions || {});
     const likes = reactions.filter((r) => r === "like").length;
     const dislikes = reactions.filter((r) => r === "dislike").length;
-    dom.interestStats.textContent = `좋아요 ${likes}건 · 덜보기 ${dislikes}건 반영 중`;
+    dom.interestStats.textContent = `좋아요 ${likes}건 · 덜보기(숨김) ${dislikes}건 반영 중`;
 
     const kwEntries = Object.entries(state.preferences.keywords || {});
     const positive = kwEntries.filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]).slice(0, 18);
@@ -956,7 +1016,7 @@
     if (negative.length) {
       htmlStr += `
         <div class="interest-section">
-          <div class="interest-section-title">덜 보고 싶은 키워드 (노출 감소)</div>
+          <div class="interest-section-title">덜 보고 싶은 키워드 (노출 감소 · 후순위)</div>
           <div class="interest-chips">
             ${negative
               .map(
@@ -979,9 +1039,11 @@
       btn.addEventListener("click", () => {
         const kw = btn.dataset.delKw;
         delete state.preferences.keywords[kw];
+        state.preferences.updatedAt = Math.floor(Date.now() / 1000);
+        state.interestsDirty = true;
         persistPreferences();
         renderInterestsDrawer();
-        showToast(`#${kw} 키워드를 제거했습니다`);
+        showToast(`#${kw} 키워드 제거됨 · 닫으면 피드에 반영`);
         fetch("/api/preferences/remove-keyword", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -993,10 +1055,11 @@
 
   function resetInterests() {
     state.preferences = emptyPreferences();
+    state.interestsDirty = false;
     persistPreferences();
     renderInterestsDrawer();
     if (state.rawNews.length || state.rawCommunity.length) computeViewFromRaw();
-    showToast("관심사 기록을 초기화했습니다");
+    showToast("관심사 기록과 숨긴 기사를 초기화했습니다");
     fetch("/api/preferences/reset", { method: "POST" }).catch(() => {});
   }
 
@@ -1064,6 +1127,7 @@
 
     const toAppend = [];
     for (const rawItem of freshCandidates) {
+      if (isArticleDisliked(rawItem)) continue;
       if (cat !== "all" && rawItem.category !== cat) continue;
       if (existingIds.has(rawItem.id)) continue;
       const tk = rawItem.topicKey || rawItem.id;
@@ -1080,8 +1144,13 @@
 
     if (!toAppend.length) return 0;
 
-    // Sort newly queued items chronologically so playlist plays them in natural order
-    toAppend.sort((a, b) => (a.publishedAt || 0) - (b.publishedAt || 0));
+    // Queue normal items chronologically first, then demoted-topic items behind them
+    toAppend.sort((a, b) => {
+      const aDem = isTopicDemoted(a) ? 1 : 0;
+      const bDem = isTopicDemoted(b) ? 1 : 0;
+      if (aDem !== bDem) return aDem - bDem;
+      return (a.publishedAt || 0) - (b.publishedAt || 0);
+    });
 
     const startIdx = state.items.length;
     const frag = document.createDocumentFragment();
@@ -1323,6 +1392,9 @@
     dom.btnBookmarks.addEventListener("click", () => openDrawer("bookmarks"));
     dom.btnInterests.addEventListener("click", () => openDrawer("interests"));
     dom.btnResetInterests.addEventListener("click", resetInterests);
+    if (dom.btnApplyInterests) {
+      dom.btnApplyInterests.addEventListener("click", applyInterestsToFeed);
+    }
     if (dom.optIncomingAppend) {
       dom.optIncomingAppend.addEventListener("click", () => setIncomingMode("append"));
     }

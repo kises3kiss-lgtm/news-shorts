@@ -1167,8 +1167,11 @@ class NewsAggregator:
 
         prefs_snapshot = self._prefs.get()
         reactions = prefs_snapshot.get("reactions", {})
+        disliked_topics = prefs_snapshot.get("dislikedTopics", {})
 
         source_pool = comm_copy if mode == "community" else news_copy
+        # Exclude articles the user explicitly disliked; keep raw lists intact for reset/restore
+        source_pool = [x for x in source_pool if reactions.get(x["id"]) != "dislike"]
         if category != "all":
             pool = [x for x in source_pool if x["category"] == category]
         else:
@@ -1201,33 +1204,44 @@ class NewsAggregator:
                 + item.get("sourceWeight", 1.0) * 1.4
                 + (0.8 if item.get("image") else 0.0)
                 + recency_decay * 4.5
-                + i_score * 0.65,
+                + i_score * 1.1,
                 2,
             )
 
-        if mode == "live":
-            pool.sort(
-                key=lambda x: (0 if x["interestScore"] <= -5.0 else 1, x["publishedAt"]),
-                reverse=True,
-            )
-        elif mode == "community":
-            # Interleave Korean & Global community issues sorted by hotness/recency
-            pool.sort(key=lambda x: (0 if x["interestScore"] <= -5.0 else 1, x["majorScore"]), reverse=True)
-        else:
-            pool.sort(key=lambda x: x["majorScore"], reverse=True)
-            if category == "all":
-                kr = [x for x in pool if x["lang"] == "ko"]
-                en = [x for x in pool if x["lang"] == "en"]
-                mixed: list[dict[str, Any]] = []
-                i = j = 0
-                while i < len(kr) or j < len(en):
+        def is_demoted(it: dict[str, Any]) -> bool:
+            tk = it.get("topicKey")
+            return bool(tk and tk in disliked_topics) or it["interestScore"] <= -2.0
+
+        def interleave(items_list: list[dict[str, Any]], ko_per_en: int = 1) -> list[dict[str, Any]]:
+            kr = [x for x in items_list if x["lang"] == "ko"]
+            en = [x for x in items_list if x["lang"] == "en"]
+            mixed: list[dict[str, Any]] = []
+            i = j = 0
+            while i < len(kr) or j < len(en):
+                for _ in range(ko_per_en):
                     if i < len(kr):
                         mixed.append(kr[i])
                         i += 1
-                    if j < len(en):
-                        mixed.append(en[j])
-                        j += 1
-                pool = mixed
+                if j < len(en):
+                    mixed.append(en[j])
+                    j += 1
+            return mixed
+
+        normal = [x for x in pool if not is_demoted(x)]
+        demoted = [x for x in pool if is_demoted(x)]
+
+        if mode == "live":
+            normal.sort(key=lambda x: x["publishedAt"], reverse=True)
+            demoted.sort(key=lambda x: (x["interestScore"], x["publishedAt"]), reverse=True)
+            pool = normal + demoted
+        elif mode == "community":
+            normal.sort(key=lambda x: x["majorScore"], reverse=True)
+            demoted.sort(key=lambda x: (x["interestScore"], x["majorScore"]), reverse=True)
+            pool = interleave(normal, 2) + interleave(demoted, 2) if category == "all" else normal + demoted
+        else:
+            normal.sort(key=lambda x: x["majorScore"], reverse=True)
+            demoted.sort(key=lambda x: (x["interestScore"], x["majorScore"]), reverse=True)
+            pool = interleave(normal, 1) + interleave(demoted, 1) if category == "all" else normal + demoted
 
         res: dict[str, Any] = {
             "mode": mode,
