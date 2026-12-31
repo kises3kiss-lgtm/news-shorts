@@ -111,7 +111,11 @@ WHITESPACE_RE = re.compile(r"\s+")
 IMG_SRC_RE = re.compile(r'<img[^>]+src=["\']([^"\']+)["\']', re.IGNORECASE)
 YONHAP_BYLINE_RE = re.compile(r"^\([^)]*연합뉴스\)\s*[^=]{0,30}=\s*")
 BREAKING_PATTERNS = re.compile(
-    r"(\[속보\]|\[긴급\]|\[1보\]|\[2보\]|\[종합\]|\bbreaking\b|\blive updates?\b|\burgent\b)",
+    r"(\[속보\]|\[긴급\]|\[1보\]|\[2보\]|\bbreaking\b|\burgent\b)",
+    re.IGNORECASE,
+)
+BOILERPLATE_RE = re.compile(
+    r"(무단\s*전재.*$|저작권\s*법.*$|ⓒ\s*[^\s]+.*$|\[사진\s*=[^\]]*\]|\[영상\s*=[^\]]*\]|Read more\.?$|Continue reading\.?$)",
     re.IGNORECASE,
 )
 
@@ -148,13 +152,14 @@ EN_STOPWORDS = {
 TOKEN_RE = re.compile(r"[가-힣]{2,}|[A-Za-z][A-Za-z0-9]{1,}")
 
 
-def clean_html(text: str, max_len: int = 230) -> str:
+def clean_html(text: str, max_len: int = 300) -> str:
     if not text:
         return ""
     unescaped = html.unescape(text)
     stripped = TAG_RE.sub(" ", unescaped)
     normalized = WHITESPACE_RE.sub(" ", stripped).strip()
     normalized = YONHAP_BYLINE_RE.sub("", normalized).strip()
+    normalized = BOILERPLATE_RE.sub("", normalized).strip()
     if len(normalized) > max_len:
         cut = normalized[:max_len].rsplit(" ", 1)[0].rstrip(" ,.;:·")
         normalized = f"{cut}…"
@@ -392,6 +397,7 @@ class PreferenceStore:
             "categories": {},
             "sources": {},
             "dislikedTopics": {},
+            "disabledSources": [],
             "updatedAt": 0,
         }
 
@@ -402,6 +408,8 @@ class PreferenceStore:
                 if isinstance(loaded, dict):
                     base = self._empty()
                     base.update(loaded)
+                    if not isinstance(base.get("disabledSources"), list):
+                        base["disabledSources"] = []
                     self._data = base
         except Exception:
             self._data = self._empty()
@@ -499,6 +507,35 @@ class PreferenceStore:
                 disliked_topics[topic_key] = int(time.time())
             elif sign > 0 and was_dislike:
                 disliked_topics.pop(topic_key, None)
+
+    def set_keyword(self, keyword: str, weight: float) -> dict[str, Any]:
+        kw = keyword.strip().lstrip("#")
+        if not kw:
+            return self.get()
+        with self._lock:
+            val = round(max(-15.0, min(15.0, float(weight))), 2)
+            if abs(val) < 0.05:
+                self._data["keywords"].pop(kw, None)
+            else:
+                self._data["keywords"][kw] = val
+            self._data["updatedAt"] = int(time.time())
+            self._save_locked()
+            return json.loads(json.dumps(self._data))
+
+    def toggle_source(self, source: str, disabled: bool) -> dict[str, Any]:
+        src = source.strip()
+        if not src:
+            return self.get()
+        with self._lock:
+            ds = list(self._data.get("disabledSources", []))
+            if disabled and src not in ds:
+                ds.append(src)
+            elif not disabled and src in ds:
+                ds.remove(src)
+            self._data["disabledSources"] = ds
+            self._data["updatedAt"] = int(time.time())
+            self._save_locked()
+            return json.loads(json.dumps(self._data))
 
     def remove_keyword(self, keyword: str) -> dict[str, Any]:
         with self._lock:
@@ -608,6 +645,7 @@ class NewsAggregator:
         self._refreshing: bool = False
         self._translator = TranslationStore(TRANSLATION_CACHE_FILE)
         self._prefs = prefs
+        self._summary_cache: dict[str, dict[str, Any]] = {}
 
     def _make_item(
         self,
@@ -685,11 +723,13 @@ class NewsAggregator:
                 else:
                     raw_title = (item.findtext("title") or "").strip()
                     link = (item.findtext("link") or "").strip()
-                    raw_desc = (item.findtext("description") or "").strip()
+                    desc_a = (item.findtext("description") or "").strip()
+                    desc_b = (item.findtext("{http://purl.org/rss/1.0/modules/content/}encoded") or "").strip()
+                    raw_desc = desc_b if len(desc_b) > len(desc_a) + 40 else (desc_a or desc_b)
                     pub_str = (item.findtext("pubDate") or "").strip()
 
                 title = clean_html(raw_title, max_len=160)
-                summary = clean_html(raw_desc, max_len=240)
+                summary = clean_html(raw_desc, max_len=300)
                 if not title or not link:
                     continue
                 if summary == title:
@@ -700,9 +740,13 @@ class NewsAggregator:
                     pub_ts = now
 
                 image = extract_image(item, raw_desc)
+                age_sec = max(0.0, now - pub_ts)
                 is_breaking = (
                     item_type == "news"
-                    and (bool(BREAKING_PATTERNS.search(title)) or (now - pub_ts <= 1800))
+                    and (
+                        age_sec <= 1800
+                        or (age_sec <= 10800 and bool(BREAKING_PATTERNS.search(title)))
+                    )
                 )
                 results.append(
                     self._make_item(
@@ -867,6 +911,7 @@ class NewsAggregator:
             if len(raw) < 10 or "공지" in raw or "이용규칙" in raw:
                 continue
             title = re.sub(r"\s+\d{2}:\d{2}\s+.*$", "", raw).strip()
+            title = re.sub(r"\s+\d{2}-\d{2}-\d{2}\s+.*$", "", title).strip()
             title = re.sub(r"\s+\d{2}-\d{2}\s+.*$", "", title).strip()
             title = re.sub(r"^\d{1,3}\s+", "", title).strip()
             title = re.sub(r"(?:\s+\d{1,4})+\s*$", "", title).strip()
@@ -1259,6 +1304,131 @@ class NewsAggregator:
             res["rawCommunity"] = comm_copy
         return res
 
+    def summarize_article(self, url: str, title: str = "", lang: str = "ko") -> dict[str, Any]:
+        clean_url = (url or "").strip()
+        if not clean_url.startswith(("http://", "https://")):
+            return {"ok": False, "bullets": [], "lead": ""}
+
+        with self._lock:
+            cached = self._summary_cache.get(clean_url)
+        if cached:
+            return cached
+
+        body = http_get_text(clean_url, timeout=7)
+        if not body:
+            return {"ok": False, "bullets": [], "lead": ""}
+
+        # Extract meta og:description / description as reliable fallback
+        meta_desc = ""
+        for pat in (
+            r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']',
+            r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:description["\']',
+            r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']+)["\']',
+            r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+name=["\']description["\']',
+        ):
+            m = re.search(pat, body, re.I)
+            if m:
+                cand = clean_html(m.group(1), max_len=280)
+                if len(cand) >= 24:
+                    meta_desc = cand
+                    break
+
+        # Strip non-content sections
+        cleaned = re.sub(
+            r"<(script|style|noscript|nav|header|footer|aside|form|iframe|svg)[^>]*>.*?</\1>",
+            " ",
+            body,
+            flags=re.S | re.I,
+        )
+        # Prefer <article> or common article body containers if present
+        article_m = re.search(r"<article[^>]*>(.*?)</article>", cleaned, re.S | re.I)
+        region = article_m.group(1) if article_m and len(article_m.group(1)) > 200 else cleaned
+
+        raw_paras = re.findall(r"<p[^>]*>(.*?)</p>", region, re.S | re.I)
+        if len(raw_paras) < 2:
+            raw_paras += re.findall(
+                r'<div[^>]+class="[^"]*(?:article|content|post_content|view_content|fr-view|document)[^"]*"[^>]*>(.*?)</div>',
+                cleaned,
+                re.S | re.I,
+            )
+
+        skip_re = re.compile(
+            r"(무단\s*전재|재배포\s*금지|저작권|구독하기|로그인|회원가입|댓글\s*\d+|광고|Copyright|All rights reserved|Subscribe|Sign up|Cookie|JavaScript|기자\s*=|뉴스레터)",
+            re.I,
+        )
+        sentences: list[str] = []
+        seen_s: set[str] = set()
+        for p in raw_paras[:45]:
+            txt = clean_html(p, max_len=600)
+            if len(txt) < 22 or skip_re.search(txt):
+                continue
+            parts = re.split(r"(?<=[.!?다요])\s+", txt)
+            for s in parts:
+                s = s.strip()
+                if len(s) < 22 or len(s) > 220:
+                    continue
+                if skip_re.search(s):
+                    continue
+                norm = re.sub(r"\W+", "", s.lower())[:40]
+                if norm in seen_s:
+                    continue
+                seen_s.add(norm)
+                sentences.append(s)
+                if len(sentences) >= 24:
+                    break
+            if len(sentences) >= 24:
+                break
+
+        if not sentences and meta_desc:
+            sentences = [meta_desc]
+
+        if not sentences:
+            return {"ok": False, "bullets": [], "lead": ""}
+
+        title_kws = set(extract_keywords(title, ""))
+        scored: list[tuple[float, int, str]] = []
+        for idx, s in enumerate(sentences):
+            s_kws = set(extract_keywords(s, ""))
+            overlap = len(title_kws & s_kws)
+            pos_bonus = 2.4 if idx == 0 else (1.5 if idx == 1 else (0.7 if idx <= 4 else 0.0))
+            num_bonus = 0.8 if re.search(r"\d+(?:%|억|만|조|원|달러|명|건|년|월|일|\.\d+)", s) else 0.0
+            quote_bonus = 0.5 if ('"' in s or "“" in s or "'" in s) else 0.0
+            len_bonus = 0.6 if 40 <= len(s) <= 155 else 0.0
+            score = overlap * 1.9 + pos_bonus + num_bonus + quote_bonus + len_bonus
+            scored.append((score, idx, s))
+
+        top_picks = sorted(scored, key=lambda x: x[0], reverse=True)[:3]
+        top_picks.sort(key=lambda x: x[1])
+        bullets = [x[2] for x in top_picks]
+
+        translated = False
+        needs_tr = (lang == "en") or (
+            bullets and not any(re.search(r"[가-힣]", b) for b in bullets)
+        )
+        if needs_tr and bullets:
+            tr_map = self._translator.translate_many_en_to_ko(bullets)
+            new_bullets: list[str] = []
+            for b in bullets:
+                tr_b, ok = tr_map.get(b, (b, False))
+                new_bullets.append(tr_b)
+                if ok:
+                    translated = True
+            bullets = new_bullets
+            if translated:
+                self._translator.save()
+
+        result = {
+            "ok": True,
+            "bullets": bullets,
+            "lead": bullets[0] if bullets else meta_desc,
+            "translated": translated,
+        }
+        with self._lock:
+            if len(self._summary_cache) > 350:
+                self._summary_cache.clear()
+            self._summary_cache[clean_url] = result
+        return result
+
 
 PREFS = PreferenceStore(PREFS_FILE)
 AGGREGATOR = NewsAggregator(PREFS)
@@ -1338,6 +1508,16 @@ class NewsShortsHandler(BaseHTTPRequestHandler):
                 )
             )
             return
+        if parsed.path == "/api/article-summary":
+            qs = urllib.parse.parse_qs(parsed.query)
+            url = qs.get("url", [""])[0]
+            title = qs.get("title", [""])[0]
+            lang = qs.get("lang", ["ko"])[0]
+            self._send_json(AGGREGATOR.summarize_article(url, title, lang))
+            return
+        if parsed.path == "/api/app-info":
+            self._send_json({"versionCode": 5, "versionName": "1.4.0", "isAndroid": False})
+            return
         if parsed.path == "/api/preferences":
             self._send_json(PREFS.get())
             return
@@ -1388,6 +1568,20 @@ class NewsShortsHandler(BaseHTTPRequestHandler):
             updated = PREFS.record_reaction(article_id, reaction, keywords, category, source, topic_key)
             self._send_json({"ok": True, "preferences": updated})
             return
+        if parsed.path == "/api/preferences/add-keyword":
+            body = self._read_json_body()
+            kw = str(body.get("keyword", "")).strip()
+            weight = float(body.get("weight", 4.0))
+            updated = PREFS.set_keyword(kw, weight)
+            self._send_json({"ok": True, "preferences": updated})
+            return
+        if parsed.path == "/api/preferences/toggle-source":
+            body = self._read_json_body()
+            src = str(body.get("source", "")).strip()
+            disabled = bool(body.get("disabled", False))
+            updated = PREFS.toggle_source(src, disabled)
+            self._send_json({"ok": True, "preferences": updated})
+            return
         if parsed.path == "/api/preferences/remove-keyword":
             body = self._read_json_body()
             kw = str(body.get("keyword", "")).strip()
@@ -1402,13 +1596,13 @@ class NewsShortsHandler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
-    print("[info] NewsShorts v1.1 starting broad news & community fetch...", flush=True)
+    print("[info] NewsShorts v1.4 starting broad news & community fetch...", flush=True)
     AGGREGATOR.refresh()
     t = threading.Thread(target=background_refresher, daemon=True)
     t.start()
 
     server = ThreadingHTTPServer((HOST, PORT), NewsShortsHandler)
-    print(f"[ready] NewsShorts v1.1 running on http://{HOST}:{PORT}", flush=True)
+    print(f"[ready] NewsShorts v1.4 running on http://{HOST}:{PORT}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

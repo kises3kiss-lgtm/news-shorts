@@ -133,6 +133,20 @@ class LocalHttpServer(
                 val includeRaw = query["raw"] in setOf("1", "true")
                 sendJson(out, engine.getSnapshotJson(mode, category, dedup, includeRaw))
             }
+            method == "GET" && path == "/api/article-summary" -> {
+                val url = query["url"] ?: ""
+                val title = query["title"] ?: ""
+                val lang = query["lang"] ?: "ko"
+                sendJson(out, engine.summarizeArticleJson(url, title, lang))
+            }
+            method == "GET" && path == "/api/app-info" -> {
+                val info = JSONObject().apply {
+                    put("versionCode", BuildConfig.VERSION_CODE)
+                    put("versionName", BuildConfig.VERSION_NAME)
+                    put("isAndroid", true)
+                }.toString()
+                sendJson(out, info)
+            }
             method == "GET" && path == "/api/preferences" -> {
                 sendJson(out, engine.getPreferencesJson())
             }
@@ -164,6 +178,22 @@ class LocalHttpServer(
                     topicKey = obj.optString("topicKey")
                 )
                 sendJson(out, res)
+            }
+            method == "POST" && path == "/api/preferences/add-keyword" -> {
+                val obj = try {
+                    JSONObject(String(bodyBytes, Charsets.UTF_8))
+                } catch (_: Throwable) {
+                    JSONObject()
+                }
+                sendJson(out, engine.setKeyword(obj.optString("keyword").trim(), obj.optDouble("weight", 4.0)))
+            }
+            method == "POST" && path == "/api/preferences/toggle-source" -> {
+                val obj = try {
+                    JSONObject(String(bodyBytes, Charsets.UTF_8))
+                } catch (_: Throwable) {
+                    JSONObject()
+                }
+                sendJson(out, engine.toggleSource(obj.optString("source").trim(), obj.optBoolean("disabled", false)))
             }
             method == "POST" && path == "/api/preferences/remove-keyword" -> {
                 val obj = try {

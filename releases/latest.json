@@ -1,0 +1,7 @@
+{
+  "versionCode": 5,
+  "versionName": "1.4.0",
+  "apkUrl": "https://raw.githubusercontent.com/kises3kiss-lgtm/news-shorts/main/releases/NewsShorts-v1.4.0.apk",
+  "releaseUrl": "https://github.com/kises3kiss-lgtm/news-shorts/releases/tag/v1.4.0",
+  "notes": "본문 3줄 핵심요약(외신 자동번역), 뉴스 기간 필터(6h/24h/3일/전체), 속보 3시간 제한, 안 본 뉴스 먼저 보기, 키워드 직접 등록 & 출처 ON/OFF, 무료 TTS 음성 듣기, 덜보기 실행 취소, 기사 공유, GitHub 인앱 원터치 자동 업데이트"
+}

@@ -1,9 +1,13 @@
 (() => {
   "use strict";
 
+  const APP_VERSION_NAME = "1.4.0";
+  const APP_VERSION_CODE = 5;
   const INTERVAL_PRESETS = [5, 8, 12, 15, 20];
   const RING_CIRCUMFERENCE = 119.38;
   const LIVE_POLL_MS = 45_000;
+  const BREAKING_TITLE_RE = /(\[속보\]|\[긴급\]|\[1보\]|\[2보\]|\bbreaking\b|\burgent\b)/i;
+  const PLACEHOLDER_SUMMARY_RE = /(화제 글입니다|커뮤니티 이슈입니다|인기 게시판에서 주목받고)/;
 
   const NEWS_CATEGORIES = [
     { id: "all", label: "전체" },
@@ -29,19 +33,12 @@
     autoplay: "newsshorts_autoplay",
     dedup: "newsshorts_reduce_dup",
     incomingMode: "newsshorts_incoming_mode",
+    maxAgeHours: "newsshorts_max_age_hours",
+    unseenFirst: "newsshorts_unseen_first",
+    seenMap: "newsshorts_seen_v1",
     bookmarks: "newsshorts_bookmarks_v1",
     preferences: "newsshorts_preferences_v1",
   };
-
-  function loadIncomingMode() {
-    try {
-      const v = localStorage.getItem(STORAGE_KEYS.incomingMode);
-      if (v === "banner" || v === "append") return v;
-    } catch {
-      // ignore
-    }
-    return "append"; // Default: playlist-style auto-append to back of queue
-  }
 
   function emptyPreferences() {
     return {
@@ -50,6 +47,7 @@
       categories: {},
       sources: {},
       dislikedTopics: {},
+      disabledSources: [],
       updatedAt: 0,
     };
   }
@@ -62,6 +60,29 @@
     } catch {
       return fallback;
     }
+  }
+
+  function loadIncomingMode() {
+    try {
+      const v = localStorage.getItem(STORAGE_KEYS.incomingMode);
+      if (v === "banner" || v === "append") return v;
+    } catch {
+      // ignore
+    }
+    return "append";
+  }
+
+  function loadMaxAgeHours() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.maxAgeHours);
+      if (raw !== null) {
+        const n = Number(raw);
+        if ([0, 6, 24, 72].includes(n)) return n;
+      }
+    } catch {
+      // ignore
+    }
+    return 24; // Default: within 24 hours
   }
 
   function loadInterval() {
@@ -84,23 +105,44 @@
     }
   }
 
+  function loadSeenMap() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEYS.seenMap);
+      const parsed = raw ? JSON.parse(raw) : {};
+      if (!parsed || typeof parsed !== "object") return {};
+      const cutoff = Math.floor(Date.now() / 1000) - 7 * 86400;
+      const cleaned = {};
+      for (const [k, ts] of Object.entries(parsed)) {
+        if (Number(ts) >= cutoff) cleaned[k] = Number(ts);
+      }
+      return cleaned;
+    } catch {
+      return {};
+    }
+  }
+
   function loadLocalPreferences() {
     try {
       const raw = localStorage.getItem(STORAGE_KEYS.preferences);
       if (!raw) return emptyPreferences();
       const parsed = JSON.parse(raw);
-      return { ...emptyPreferences(), ...(parsed && typeof parsed === "object" ? parsed : {}) };
+      const merged = { ...emptyPreferences(), ...(parsed && typeof parsed === "object" ? parsed : {}) };
+      if (!Array.isArray(merged.disabledSources)) merged.disabledSources = [];
+      return merged;
     } catch {
       return emptyPreferences();
     }
   }
 
   const state = {
-    mode: "major", // "major" | "live" | "community"
+    mode: "major",
     newsCategory: "all",
     commCategory: "all",
     reduceDuplicates: loadBool(STORAGE_KEYS.dedup, true),
-    incomingMode: loadIncomingMode(), // "append" (default) | "banner"
+    incomingMode: loadIncomingMode(),
+    maxAgeHours: loadMaxAgeHours(),
+    unseenFirst: loadBool(STORAGE_KEYS.unseenFirst, true),
+    seenMap: loadSeenMap(),
     collapsedCount: 0,
     rawNews: [],
     rawCommunity: [],
@@ -111,16 +153,25 @@
     updatedAt: 0,
     autoplay: loadBool(STORAGE_KEYS.autoplay, true),
     intervalSec: loadInterval(),
+    ttsEnabled: false,
+    ttsSpeakingId: null,
     holdPaused: false,
     openDrawer: null,
     tabHidden: false,
     elapsedMs: 0,
     lastFrameTime: 0,
     showOriginalIds: new Set(),
+    expandedSummaryIds: new Set(),
+    summaryCache: new Map(),
+    summaryPending: new Set(),
     bookmarks: loadBookmarks(),
     preferences: loadLocalPreferences(),
     interestsDirty: false,
+    lastDislikeUndo: null,
+    availableUpdate: null,
     toastTimer: null,
+    seenTimer: null,
+    ttsNextTimer: null,
   };
 
   const dom = {
@@ -133,6 +184,7 @@
     slideCounter: document.getElementById("slide-counter"),
     categoryStrip: document.getElementById("category-strip"),
     newBanner: document.getElementById("new-stories-banner"),
+    updateBanner: document.getElementById("update-banner"),
     btnRefresh: document.getElementById("btn-refresh"),
     btnInterests: document.getElementById("btn-interests"),
     interestBadge: document.getElementById("interest-badge"),
@@ -144,6 +196,8 @@
     ringProgress: document.getElementById("ring-progress"),
     btnInterval: document.getElementById("btn-interval"),
     intervalValue: document.getElementById("interval-value"),
+    btnTts: document.getElementById("btn-tts"),
+    ttsLabel: document.getElementById("tts-label"),
     btnLike: document.getElementById("btn-like"),
     likeLabel: document.getElementById("like-label"),
     btnDislike: document.getElementById("btn-dislike"),
@@ -153,6 +207,7 @@
     translateLabel: document.getElementById("translate-label"),
     btnSave: document.getElementById("btn-save"),
     saveLabel: document.getElementById("save-label"),
+    btnShare: document.getElementById("btn-share"),
     btnPrev: document.getElementById("btn-prev"),
     btnNext: document.getElementById("btn-next"),
     pauseIndicator: document.getElementById("pause-indicator"),
@@ -166,6 +221,16 @@
     btnApplyInterests: document.getElementById("btn-apply-interests"),
     optIncomingAppend: document.getElementById("opt-incoming-append"),
     optIncomingBanner: document.getElementById("opt-incoming-banner"),
+    seenStats: document.getElementById("seen-stats"),
+    btnToggleUnseen: document.getElementById("btn-toggle-unseen"),
+    btnClearSeen: document.getElementById("btn-clear-seen"),
+    inputCustomKw: document.getElementById("input-custom-kw"),
+    btnAddKwLike: document.getElementById("btn-add-kw-like"),
+    btnAddKwDislike: document.getElementById("btn-add-kw-dislike"),
+    sourcesToggleList: document.getElementById("sources-toggle-list"),
+    updateStatusText: document.getElementById("update-status-text"),
+    btnCheckUpdate: document.getElementById("btn-check-update"),
+    btnInstallUpdate: document.getElementById("btn-install-update"),
     relatedDrawer: document.getElementById("related-drawer"),
     relatedList: document.getElementById("related-list"),
   };
@@ -202,13 +267,57 @@
     updateBadges();
   }
 
-  function showToast(msg) {
-    dom.toast.textContent = msg;
-    dom.toast.classList.remove("hidden");
+  function persistSeenMap() {
+    try {
+      const entries = Object.entries(state.seenMap);
+      if (entries.length > 850) {
+        entries.sort((a, b) => b[1] - a[1]);
+        state.seenMap = Object.fromEntries(entries.slice(0, 750));
+      }
+      localStorage.setItem(STORAGE_KEYS.seenMap, JSON.stringify(state.seenMap));
+    } catch {
+      // ignore
+    }
+  }
+
+  function markArticleSeen(articleId) {
+    if (!articleId) return;
+    if (!state.seenMap[articleId]) {
+      state.seenMap[articleId] = Math.floor(Date.now() / 1000);
+      persistSeenMap();
+    }
+  }
+
+  function showToast(msg, actionLabel = "", onAction = null, durationMs = 2000) {
     clearTimeout(state.toastTimer);
-    state.toastTimer = setTimeout(() => {
-      dom.toast.classList.add("hidden");
-    }, 1900);
+    dom.toast.innerHTML = "";
+    dom.toast.classList.remove("hidden", "has-action");
+
+    if (actionLabel && typeof onAction === "function") {
+      dom.toast.classList.add("has-action");
+      const span = document.createElement("span");
+      span.textContent = msg;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "toast-undo-btn";
+      btn.textContent = actionLabel;
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        clearTimeout(state.toastTimer);
+        dom.toast.classList.add("hidden");
+        onAction();
+      });
+      dom.toast.appendChild(span);
+      dom.toast.appendChild(btn);
+      state.toastTimer = setTimeout(() => {
+        dom.toast.classList.add("hidden");
+      }, Math.max(durationMs, 4200));
+    } else {
+      dom.toast.textContent = msg;
+      state.toastTimer = setTimeout(() => {
+        dom.toast.classList.add("hidden");
+      }, durationMs);
+    }
   }
 
   function formatRelativeTime(epochSec) {
@@ -218,6 +327,29 @@
     if (diff < 3600) return `${Math.floor(diff / 60)}분 전`;
     if (diff < 86400) return `${Math.floor(diff / 3600)}시간 전`;
     return `${Math.floor(diff / 86400)}일 전`;
+  }
+
+  function isCurrentlyBreaking(item) {
+    if (!item || item.itemType !== "news") return false;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const ageSec = Math.max(0, nowSec - (item.publishedAt || 0));
+    if (ageSec <= 1800) return true;
+    if (ageSec <= 10800 && BREAKING_TITLE_RE.test(item.title || "")) return true;
+    return false;
+  }
+
+  function passesAgeFilter(item) {
+    if (!item) return false;
+    if (!state.maxAgeHours || state.maxAgeHours <= 0) return true;
+    if (!item.publishedAt) return true;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const ageSec = Math.max(0, nowSec - item.publishedAt);
+    return ageSec <= state.maxAgeHours * 3600;
+  }
+
+  function isSourceDisabled(source) {
+    const ds = state.preferences.disabledSources || [];
+    return Boolean(source && ds.includes(source));
   }
 
   function getMonogram(source) {
@@ -275,8 +407,10 @@
     dom.bookmarkBadge.textContent = String(bmCount);
     dom.bookmarkBadge.classList.toggle("hidden", bmCount === 0);
 
-    const reactCount = Object.keys(state.preferences.reactions || {}).length;
-    dom.interestBadge.textContent = String(reactCount);
+    const reactCount =
+      Object.keys(state.preferences.reactions || {}).length +
+      Object.keys(state.preferences.keywords || {}).length;
+    dom.interestBadge.textContent = String(Math.min(99, reactCount));
     dom.interestBadge.classList.toggle("hidden", reactCount === 0);
   }
 
@@ -309,9 +443,7 @@
     });
 
     const dedupBtn = document.getElementById("btn-dedup");
-    if (dedupBtn) {
-      dedupBtn.addEventListener("click", toggleDedup);
-    }
+    if (dedupBtn) dedupBtn.addEventListener("click", toggleDedup);
   }
 
   function isArticleDisliked(item) {
@@ -327,7 +459,14 @@
   function scoreArticleLocal(item) {
     const prefs = state.preferences;
     let score = 0;
-    for (const kw of item.keywords || []) score += prefs.keywords?.[kw] || 0;
+    const kws = new Set(item.keywords || []);
+    // Also match custom keywords against title/summary substrings!
+    const textHay = `${item.title || ""} ${item.summary || ""}`.toLowerCase();
+    for (const [kw, w] of Object.entries(prefs.keywords || {})) {
+      if (kws.has(kw) || (kw.length >= 2 && textHay.includes(kw.toLowerCase()))) {
+        score += w;
+      }
+    }
     score += prefs.categories?.[item.category] || 0;
     score += prefs.sources?.[item.source] || 0;
     if (item.topicKey && prefs.dislikedTopics?.[item.topicKey]) score -= 6.0;
@@ -348,11 +487,36 @@
     return mixed;
   }
 
+  function sortBucket(list, cat, isDemotedBucket = false) {
+    if (!list.length) return [];
+    const copy = [...list];
+    if (state.mode === "live") {
+      if (isDemotedBucket) {
+        copy.sort((a, b) => (b.interestScore - a.interestScore) || ((b.publishedAt || 0) - (a.publishedAt || 0)));
+      } else {
+        copy.sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
+      }
+      return copy;
+    }
+    if (isDemotedBucket) {
+      copy.sort((a, b) => (b.interestScore - a.interestScore) || (b.majorScore - a.majorScore));
+    } else {
+      copy.sort((a, b) => b.majorScore - a.majorScore);
+    }
+    if (cat === "all") {
+      return interleaveByLang(copy, state.mode === "community" ? 2 : 1);
+    }
+    return copy;
+  }
+
   function computeViewFromRaw() {
     const base = state.mode === "community" ? state.rawCommunity : state.rawNews;
-    // Exclude articles the user explicitly pressed "덜보기" on; similar topics stay eligible (demoted, not blocked)
-    const sourcePool = base.filter((x) => !isArticleDisliked(x)).map((x) => ({ ...x }));
     const cat = activeCategory();
+
+    // Filter out explicitly disliked articles, disabled sources, and articles outside date filter
+    const sourcePool = base
+      .filter((x) => !isArticleDisliked(x) && !isSourceDisabled(x.source) && passesAgeFilter(x))
+      .map((x) => ({ ...x }));
 
     let pool = cat === "all" ? sourcePool : sourcePool.filter((x) => x.category === cat);
 
@@ -380,6 +544,7 @@
       const interestScore = scoreArticleLocal(item);
       item.interestScore = interestScore;
       item.reaction = state.preferences.reactions?.[item.id] || null;
+      item.isBreaking = isCurrentlyBreaking(item);
       const ageHours = Math.max(0.05, (now - (item.publishedAt || now)) / 3600);
       const recencyDecay = 1 / (1 + Math.log1p(ageHours));
       item.majorScore =
@@ -394,28 +559,20 @@
     const normal = pool.filter((x) => !isTopicDemoted(x));
     const demoted = pool.filter((x) => isTopicDemoted(x));
 
-    if (state.mode === "live") {
-      // Strictly newest-first for normal articles; disliked topics/keywords pushed to back
-      normal.sort((a, b) => (b.publishedAt || 0) - (a.publishedAt || 0));
-      demoted.sort((a, b) => (b.interestScore - a.interestScore) || ((b.publishedAt || 0) - (a.publishedAt || 0)));
-      pool = [...normal, ...demoted];
-    } else if (state.mode === "community") {
-      normal.sort((a, b) => b.majorScore - a.majorScore);
-      demoted.sort((a, b) => (b.interestScore - a.interestScore) || (b.majorScore - a.majorScore));
-      pool =
-        cat === "all"
-          ? [...interleaveByLang(normal, 2), ...interleaveByLang(demoted, 2)]
-          : [...normal, ...demoted];
+    let ordered;
+    if (state.unseenFirst) {
+      const unseenNormal = normal.filter((x) => !state.seenMap[x.id]);
+      const seenNormal = normal.filter((x) => Boolean(state.seenMap[x.id]));
+      ordered = [
+        ...sortBucket(unseenNormal, cat, false),
+        ...sortBucket(seenNormal, cat, false),
+        ...sortBucket(demoted, cat, true),
+      ];
     } else {
-      normal.sort((a, b) => b.majorScore - a.majorScore);
-      demoted.sort((a, b) => (b.interestScore - a.interestScore) || (b.majorScore - a.majorScore));
-      pool =
-        cat === "all"
-          ? [...interleaveByLang(normal, 1), ...interleaveByLang(demoted, 1)]
-          : [...normal, ...demoted];
+      ordered = [...sortBucket(normal, cat, false), ...sortBucket(demoted, cat, true)];
     }
 
-    state.items = pool;
+    state.items = ordered;
     state.collapsedCount = collapsed;
     renderCategoryStrip();
     renderFeed(true);
@@ -447,6 +604,34 @@
       if (sign < 0 && wasDislike) prefs.dislikedTopics[topicKey] = Math.floor(Date.now() / 1000);
       else if (sign > 0 && wasDislike) delete prefs.dislikedTopics[topicKey];
     }
+  }
+
+  function renderDeepSummaryHtml(item) {
+    const cached = state.summaryCache.get(item.id);
+    if (!state.expandedSummaryIds.has(item.id)) return "";
+    if (!cached) {
+      return `
+        <div class="deep-summary-box">
+          <div class="deep-summary-title">핵심 3줄 요약 불러오는 중...</div>
+        </div>
+      `;
+    }
+    if (!cached.bullets || !cached.bullets.length) {
+      return `
+        <div class="deep-summary-box">
+          <div class="deep-summary-title">핵심 요약</div>
+          <div class="deep-summary-list">${escapeHtml(item.summary || "원문 기사에서 추가 본문을 가져오지 못했습니다.")}</div>
+        </div>
+      `;
+    }
+    return `
+      <div class="deep-summary-box">
+        <div class="deep-summary-title">핵심 3줄 요약${cached.translated ? " · 자동번역" : ""}</div>
+        <ul class="deep-summary-list">
+          ${cached.bullets.map((b) => `<li>${escapeHtml(b)}</li>`).join("")}
+        </ul>
+      </div>
+    `;
   }
 
   function renderSlideCard(item, index) {
@@ -489,8 +674,11 @@
     const summaryText = showOrig ? item.originalSummary : item.summary;
     const isEnglishDisplayed = showOrig && item.lang === "en";
     const isFresh = state.newlyAddedIds.has(item.id);
+    const isBreakingNow = isCurrentlyBreaking(item);
+    const isSeen = Boolean(state.seenMap[item.id]);
     const isInterestMatch = (item.interestScore || 0) >= 2.0;
     const isCommunity = item.itemType === "community";
+    const isSummaryOpen = state.expandedSummaryIds.has(item.id);
     const relatedCount = Array.isArray(item.relatedStories) ? item.relatedStories.length : 0;
     const keywords = Array.isArray(item.keywords) ? item.keywords.slice(0, 3) : [];
 
@@ -499,9 +687,10 @@
     content.innerHTML = `
       <div class="meta-line">
         ${isFresh ? '<span class="new-live-tag">NEW</span>' : ""}
-        ${item.isBreaking ? '<span class="breaking-tag">속보</span>' : ""}
+        ${isBreakingNow ? '<span class="breaking-tag">속보</span>' : ""}
         ${item.categoryLabel ? `<span class="category-tag">${escapeHtml(item.categoryLabel)}</span>` : ""}
         ${isInterestMatch ? '<span class="interest-match-tag">관심 주제</span>' : ""}
+        ${isSeen ? '<span class="seen-tag">읽음</span>' : ""}
         <span class="source-name">${escapeHtml(item.source)}</span>
         <span class="meta-dot">·</span>
         <span class="time-ago">${escapeHtml(formatRelativeTime(item.publishedAt))}</span>
@@ -514,10 +703,11 @@
       </div>
       <h2 class="story-headline ${isEnglishDisplayed ? "is-english" : ""}">${escapeHtml(headlineText)}</h2>
       ${
-        summaryText
+        !isSummaryOpen && summaryText
           ? `<p class="story-summary ${isEnglishDisplayed ? "is-english" : ""}">${escapeHtml(summaryText)}</p>`
           : ""
       }
+      ${renderDeepSummaryHtml(item)}
       ${
         keywords.length
           ? `<div class="keyword-row">${keywords
@@ -533,6 +723,9 @@
             <polyline points="7 7 17 7 17 17" />
           </svg>
         </a>
+        <button class="summary-btn ${isSummaryOpen ? "is-open" : ""}" type="button">
+          ${isSummaryOpen ? "요약 접기" : "3줄 핵심요약"}
+        </button>
         ${
           relatedCount > 0
             ? `<button class="cluster-btn" type="button" data-cluster-index="${index}">같은 주제 +${relatedCount}건</button>`
@@ -545,11 +738,20 @@
     linkEl.addEventListener("click", (ev) => {
       ev.stopPropagation();
       if (state.autoplay) setAutoplay(false, true);
+      stopTts();
       if (window.AndroidBridge && window.AndroidBridge.openExternalUrl) {
         ev.preventDefault();
         window.AndroidBridge.openExternalUrl(item.link);
       }
     });
+
+    const summaryBtn = content.querySelector(".summary-btn");
+    if (summaryBtn) {
+      summaryBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        toggleDeepSummary(item);
+      });
+    }
 
     const clusterBtn = content.querySelector(".cluster-btn");
     if (clusterBtn) {
@@ -565,15 +767,99 @@
     return slide;
   }
 
+  function replaceSlideElementById(articleId) {
+    const idx = state.items.findIndex((x) => x.id === articleId);
+    if (idx < 0) return;
+    const item = state.items[idx];
+    const allSlides = Array.from(dom.feed.querySelectorAll(".news-slide"));
+    const oldSlide = allSlides.find((el) => el.dataset.id === articleId);
+    if (!oldSlide) return;
+
+    const replacement = renderSlideCard(item, idx);
+    if (idx === state.activeIndex) {
+      replacement.classList.add("is-active");
+      if (!isEffectivelyRunning()) replacement.classList.add("is-paused");
+    }
+    if (slideObserver) slideObserver.unobserve(oldSlide);
+    oldSlide.replaceWith(replacement);
+    if (slideObserver) slideObserver.observe(replacement);
+  }
+
+  async function fetchArticleSummary(item, silent = false) {
+    if (!item || !item.link) return null;
+    if (state.summaryCache.has(item.id)) return state.summaryCache.get(item.id);
+    if (state.summaryPending.has(item.id)) return null;
+    state.summaryPending.add(item.id);
+
+    try {
+      const qs = new URLSearchParams({
+        url: item.link,
+        title: item.originalTitle || item.title || "",
+        lang: item.lang || "ko",
+      });
+      const res = await fetch(`/api/article-summary?${qs.toString()}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      state.summaryCache.set(item.id, data);
+      if (data && data.ok && data.lead) {
+        const isThin = !item.summary || item.summary.length < 35 || PLACEHOLDER_SUMMARY_RE.test(item.summary);
+        if (isThin) {
+          item.summary = data.bullets.slice(0, 2).join(" ");
+        }
+      }
+      return data;
+    } catch {
+      if (!silent) {
+        state.summaryCache.set(item.id, { ok: false, bullets: [], lead: "" });
+      }
+      return null;
+    } finally {
+      state.summaryPending.delete(item.id);
+    }
+  }
+
+  async function toggleDeepSummary(item) {
+    if (state.expandedSummaryIds.has(item.id)) {
+      state.expandedSummaryIds.delete(item.id);
+      replaceSlideElementById(item.id);
+      return;
+    }
+    // Pause countdown while user reads deep 3-bullet summary
+    state.elapsedMs = 0;
+    state.expandedSummaryIds.add(item.id);
+    replaceSlideElementById(item.id);
+
+    if (!state.summaryCache.has(item.id)) {
+      await fetchArticleSummary(item, false);
+      if (state.expandedSummaryIds.has(item.id)) {
+        replaceSlideElementById(item.id);
+      }
+    }
+  }
+
+  function maybeAutoEnhanceSummary(item) {
+    if (!item || !item.link) return;
+    const isThin = !item.summary || item.summary.length < 35 || PLACEHOLDER_SUMMARY_RE.test(item.summary);
+    if (!isThin || state.summaryCache.has(item.id) || state.summaryPending.has(item.id)) return;
+    fetchArticleSummary(item, true).then((data) => {
+      if (data && data.ok && data.lead) {
+        replaceSlideElementById(item.id);
+      }
+    });
+  }
+
   function renderFeed(resetScroll = true) {
     if (slideObserver) slideObserver.disconnect();
     dom.feed.innerHTML = "";
+    stopTts();
 
     if (!state.items.length) {
-      const emptySub =
-        state.mode === "community" && activeCategory() === "reddit"
-          ? "현재 네트워크에서 레딧 응답이 제한되었거나 로딩 중입니다. 잠시 후 새로고침해 주세요."
-          : "오른쪽 상단 새로고침 버튼을 누르거나 다른 분야를 선택해 보세요.";
+      let emptySub = "오른쪽 상단 새로고침 버튼을 누르거나 다른 분야를 선택해 보세요.";
+      if (state.mode === "community" && activeCategory() === "reddit") {
+        emptySub = "현재 네트워크에서 레딧 응답이 제한되었거나 로딩 중입니다. 잠시 후 새로고침해 주세요.";
+      } else if (state.maxAgeHours > 0) {
+        emptySub = `최근 ${state.maxAgeHours}시간 이내 기사가 없습니다. 설정에서 기간 필터를 넓혀 보세요.`;
+      }
       dom.feed.innerHTML = `
         <div class="loading-slide">
           <p class="loading-title">표시할 항목이 없습니다</p>
@@ -620,8 +906,15 @@
   }
 
   function onActiveIndexChanged(index) {
+    const prevItem = state.items[state.activeIndex];
+    if (prevItem && index !== state.activeIndex) {
+      markArticleSeen(prevItem.id);
+    }
+
     state.activeIndex = index;
     state.elapsedMs = 0;
+    clearTimeout(state.seenTimer);
+    clearTimeout(state.ttsNextTimer);
 
     const slides = dom.feed.querySelectorAll(".news-slide");
     slides.forEach((el, idx) => {
@@ -637,15 +930,31 @@
       dom.ambientBg.style.backgroundImage = "none";
     }
 
+    if (item) {
+      state.seenTimer = setTimeout(() => markArticleSeen(item.id), 1800);
+      maybeAutoEnhanceSummary(item);
+    }
+
     const total = state.items.length;
     dom.slideCounter.textContent = `${String(index + 1).padStart(2, "0")} / ${String(total).padStart(2, "0")}`;
     syncRailForActiveSlide();
     updateProgressVisuals();
+
+    if (state.ttsEnabled && isEffectivelyRunning()) {
+      speakActiveSlide();
+    } else {
+      stopTts();
+    }
   }
 
   function syncRailForActiveSlide() {
     const item = state.items[state.activeIndex];
     dom.intervalValue.textContent = `${state.intervalSec}s`;
+
+    if (dom.btnTts) {
+      dom.btnTts.classList.toggle("is-tts-on", state.ttsEnabled);
+      if (dom.ttsLabel) dom.ttsLabel.textContent = state.ttsEnabled ? "읽는중" : "듣기";
+    }
 
     if (state.autoplay) {
       dom.autoplayIcon.innerHTML = `
@@ -694,7 +1003,7 @@
 
   function updateProgressVisuals() {
     const totalMs = state.intervalSec * 1000;
-    const ratio = state.autoplay ? Math.min(1, state.elapsedMs / totalMs) : 0;
+    const ratio = state.autoplay && !state.ttsEnabled ? Math.min(1, state.elapsedMs / totalMs) : 0;
     dom.progressFill.style.width = `${(ratio * 100).toFixed(2)}%`;
 
     const offset = RING_CIRCUMFERENCE * (1 - ratio);
@@ -702,6 +1011,7 @@
 
     if (!state.autoplay) dom.autoplayLabel.textContent = "정지";
     else if (state.holdPaused) dom.autoplayLabel.textContent = "잠깐멈춤";
+    else if (state.ttsEnabled) dom.autoplayLabel.textContent = "음성";
     else {
       const remain = Math.max(1, Math.ceil((totalMs - state.elapsedMs) / 1000));
       dom.autoplayLabel.textContent = `${remain}초`;
@@ -723,7 +1033,12 @@
     } catch {
       // ignore
     }
-    if (!enabled) state.elapsedMs = 0;
+    if (!enabled) {
+      state.elapsedMs = 0;
+      stopTts();
+    } else if (state.ttsEnabled && isEffectivelyRunning()) {
+      speakActiveSlide();
+    }
     const activeSlide = dom.feed.querySelector(".news-slide.is-active");
     if (activeSlide) activeSlide.classList.toggle("is-paused", !isEffectivelyRunning());
     syncRailForActiveSlide();
@@ -749,6 +1064,93 @@
     showToast(`자동넘기기 간격: ${nextSec}초`);
   }
 
+  // --- Hands-Free Free On-Device TTS ---
+  function stopTts() {
+    clearTimeout(state.ttsNextTimer);
+    state.ttsSpeakingId = null;
+    if (window.AndroidBridge && window.AndroidBridge.stopSpeaking) {
+      try {
+        window.AndroidBridge.stopSpeaking();
+      } catch {
+        // ignore
+      }
+    }
+    if (typeof window.speechSynthesis !== "undefined") {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  function speakActiveSlide() {
+    const item = state.items[state.activeIndex];
+    if (!item || !state.ttsEnabled || !isEffectivelyRunning()) return;
+    stopTts();
+
+    const cached = state.summaryCache.get(item.id);
+    const bodyText =
+      cached && cached.bullets && cached.bullets.length
+        ? cached.bullets.slice(0, 2).join(". ")
+        : item.summary && !PLACEHOLDER_SUMMARY_RE.test(item.summary)
+        ? item.summary
+        : "";
+    const speechText = `${item.source || "뉴스"}. ${item.title || ""}. ${bodyText}`.trim().slice(0, 420);
+    state.ttsSpeakingId = item.id;
+
+    if (window.AndroidBridge && window.AndroidBridge.speakText) {
+      try {
+        window.AndroidBridge.speakText(speechText, item.id);
+        return;
+      } catch {
+        // fall through to Web Speech API
+      }
+    }
+
+    if (typeof window.speechSynthesis !== "undefined") {
+      try {
+        const utt = new SpeechSynthesisUtterance(speechText);
+        utt.lang = "ko-KR";
+        utt.rate = 1.05;
+        utt.onend = () => window.__onTtsDone(item.id);
+        utt.onerror = () => window.__onTtsDone(item.id);
+        window.speechSynthesis.speak(utt);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  function toggleTts() {
+    state.ttsEnabled = !state.ttsEnabled;
+    if (state.ttsEnabled) {
+      if (!state.autoplay) setAutoplay(true, true);
+      syncRailForActiveSlide();
+      updateProgressVisuals();
+      showToast("음성 읽어주기 ON · 다 읽으면 다음 뉴스로 이동");
+      speakActiveSlide();
+    } else {
+      stopTts();
+      syncRailForActiveSlide();
+      updateProgressVisuals();
+      showToast("음성 읽어주기 OFF");
+    }
+  }
+
+  window.__onTtsDone = function (articleId) {
+    if (!state.ttsEnabled || state.ttsSpeakingId !== articleId) return;
+    state.ttsSpeakingId = null;
+    if (!isEffectivelyRunning()) return;
+    clearTimeout(state.ttsNextTimer);
+    state.ttsNextTimer = setTimeout(() => {
+      if (state.ttsEnabled && isEffectivelyRunning()) {
+        goToIndex(state.activeIndex + 1);
+      }
+    }, 650);
+  };
+
+  // --- Dislike Instant Remove + Undo ---
   function removeSlideById(articleId) {
     const idx = state.items.findIndex((x) => x.id === articleId);
     if (idx < 0) return;
@@ -783,6 +1185,58 @@
     onActiveIndexChanged(nextIdx);
   }
 
+  function undoLastDislike() {
+    const undo = state.lastDislikeUndo;
+    if (!undo || !undo.item) return;
+    state.lastDislikeUndo = null;
+    const { item, index } = undo;
+
+    if (state.preferences.reactions?.[item.id] === "dislike") {
+      applyLocalDelta(item.keywords, item.category, item.source, item.topicKey, +1, true);
+      delete state.preferences.reactions[item.id];
+      state.preferences.updatedAt = Math.floor(Date.now() / 1000);
+      item.reaction = null;
+      persistPreferences();
+
+      fetch("/api/reaction", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          articleId: item.id,
+          reaction: "none",
+          keywords: item.keywords || [],
+          category: item.category || "",
+          source: item.source || "",
+          topicKey: item.topicKey || "",
+        }),
+      }).catch(() => {});
+    }
+
+    // Re-insert slide back at its previous index cleanly
+    const insertIdx = Math.max(0, Math.min(index, state.items.length));
+    if (!state.items.some((x) => x.id === item.id)) {
+      state.items.splice(insertIdx, 0, item);
+      const newSlide = renderSlideCard(item, insertIdx);
+      const existingSlides = dom.feed.querySelectorAll(".news-slide");
+      if (existingSlides[insertIdx]) {
+        dom.feed.insertBefore(newSlide, existingSlides[insertIdx]);
+      } else {
+        dom.feed.appendChild(newSlide);
+      }
+      if (slideObserver) slideObserver.observe(newSlide);
+
+      const allNow = dom.feed.querySelectorAll(".news-slide");
+      allNow.forEach((el, i) => {
+        el.dataset.index = String(i);
+        const cb = el.querySelector(".cluster-btn");
+        if (cb) cb.dataset.clusterIndex = String(i);
+      });
+      newSlide.scrollIntoView({ behavior: "instant", block: "start" });
+      onActiveIndexChanged(insertIdx);
+    }
+    showToast("덜보기를 취소했습니다");
+  }
+
   function sendReaction(targetReaction) {
     const item = state.items[state.activeIndex];
     if (!item) return;
@@ -813,7 +1267,8 @@
       showToast(kwPreview ? `관심사에 반영됨 (${kwPreview})` : "좋아요 · 관심사에 반영됨");
     } else if (nextReaction === "dislike") {
       const dislikedId = item.id;
-      showToast("이 기사는 숨기고 유사 주제는 후순위로 미룹니다");
+      state.lastDislikeUndo = { item: { ...item }, index: state.activeIndex };
+      showToast("이 기사 숨김 · 유사 주제 후순위", "실행 취소", undoLastDislike, 4500);
       setTimeout(() => removeSlideById(dislikedId), 180);
     } else {
       showToast("관심사 표시를 취소했습니다");
@@ -838,14 +1293,7 @@
     if (!item || !item.translated) return;
     if (state.showOriginalIds.has(item.id)) state.showOriginalIds.delete(item.id);
     else state.showOriginalIds.add(item.id);
-    const oldSlide = dom.feed.querySelector(`.news-slide[data-index="${state.activeIndex}"]`);
-    if (oldSlide) {
-      const replacement = renderSlideCard(item, state.activeIndex);
-      replacement.classList.add("is-active");
-      if (!isEffectivelyRunning()) replacement.classList.add("is-paused");
-      oldSlide.replaceWith(replacement);
-      if (slideObserver) slideObserver.observe(replacement);
-    }
+    replaceSlideElementById(item.id);
     syncRailForActiveSlide();
     showToast(state.showOriginalIds.has(item.id) ? "영문 원문으로 표시" : "한국어 번역으로 표시");
   }
@@ -871,9 +1319,34 @@
     syncRailForActiveSlide();
   }
 
+  async function shareCurrentArticle() {
+    const item = state.items[state.activeIndex];
+    if (!item) return;
+    const shareTitle = `[${item.source}] ${item.title}`;
+    if (window.AndroidBridge && window.AndroidBridge.shareArticle) {
+      window.AndroidBridge.shareArticle(shareTitle, item.link);
+      return;
+    }
+    if (navigator.share) {
+      try {
+        await navigator.share({ title: shareTitle, text: item.summary || shareTitle, url: item.link });
+        return;
+      } catch {
+        // user canceled or unsupported
+      }
+    }
+    try {
+      await navigator.clipboard.writeText(`${shareTitle}\n${item.link}`);
+      showToast("제목과 링크를 복사했습니다");
+    } catch {
+      showToast("공유 기능을 사용할 수 없습니다");
+    }
+  }
+
   function openDrawer(name) {
     closeAllDrawers();
     state.openDrawer = name;
+    stopTts();
     if (name === "bookmarks") {
       renderBookmarksDrawer();
       dom.bookmarksDrawer.classList.remove("hidden");
@@ -898,13 +1371,14 @@
       state.interestsDirty = false;
       if (state.rawNews.length || state.rawCommunity.length) {
         computeViewFromRaw();
-        showToast("수정된 관심사를 피드에 반영했습니다");
+        showToast("수정된 설정·관심사를 피드에 반영했습니다");
       }
       return;
     }
 
     const activeSlide = dom.feed.querySelector(".news-slide.is-active");
     if (activeSlide) activeSlide.classList.toggle("is-paused", !isEffectivelyRunning());
+    if (state.ttsEnabled && isEffectivelyRunning()) speakActiveSlide();
   }
 
   function applyInterestsToFeed() {
@@ -970,22 +1444,114 @@
     });
   }
 
+  function renderSourcesToggleList() {
+    if (!dom.sourcesToggleList) return;
+    const allSources = new Set();
+    for (const it of [...state.rawNews, ...state.rawCommunity]) {
+      if (it.source) allSources.add(it.source);
+    }
+    for (const ds of state.preferences.disabledSources || []) {
+      if (ds) allSources.add(ds);
+    }
+    const sorted = Array.from(allSources).sort((a, b) => a.localeCompare(b, "ko"));
+    if (!sorted.length) {
+      dom.sourcesToggleList.innerHTML = '<span class="setting-desc">출처 목록 불러오는 중...</span>';
+      return;
+    }
+    const disabledSet = new Set(state.preferences.disabledSources || []);
+    dom.sourcesToggleList.innerHTML = sorted
+      .map(
+        (src) => `
+        <button class="source-chip ${disabledSet.has(src) ? "is-off" : ""}" type="button" data-source-toggle="${escapeHtml(src)}">
+          ${escapeHtml(src)}
+        </button>
+      `
+      )
+      .join("");
+
+    dom.sourcesToggleList.querySelectorAll("[data-source-toggle]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const src = btn.dataset.sourceToggle;
+        const ds = new Set(state.preferences.disabledSources || []);
+        const nextDisabled = !ds.has(src);
+        if (nextDisabled) ds.add(src);
+        else ds.delete(src);
+        state.preferences.disabledSources = Array.from(ds);
+        state.preferences.updatedAt = Math.floor(Date.now() / 1000);
+        state.interestsDirty = true;
+        persistPreferences();
+        renderSourcesToggleList();
+        showToast(nextDisabled ? `${src} 출처 숨김 (닫으면 반영)` : `${src} 출처 다시 켜짐`);
+        fetch("/api/preferences/toggle-source", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ source: src, disabled: nextDisabled }),
+        }).catch(() => {});
+      });
+    });
+  }
+
+  function addCustomKeyword(weight) {
+    if (!dom.inputCustomKw) return;
+    const raw = dom.inputCustomKw.value.trim().replace(/^#+/, "");
+    if (raw.length < 2) {
+      showToast("2글자 이상 키워드를 입력해 주세요");
+      return;
+    }
+    state.preferences.keywords[raw] = weight;
+    state.preferences.updatedAt = Math.floor(Date.now() / 1000);
+    state.interestsDirty = true;
+    persistPreferences();
+    dom.inputCustomKw.value = "";
+    renderInterestsDrawer();
+    showToast(weight > 0 ? `#${raw} 선호 키워드 등록됨` : `#${raw} 덜보기 키워드 등록됨`);
+    fetch("/api/preferences/add-keyword", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ keyword: raw, weight }),
+    }).catch(() => {});
+  }
+
+  function syncSettingsControlsUi() {
+    document.querySelectorAll("[data-max-age]").forEach((btn) => {
+      const val = Number(btn.dataset.maxAge);
+      const active = val === state.maxAgeHours;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-checked", String(active));
+    });
+
+    if (dom.btnToggleUnseen) {
+      dom.btnToggleUnseen.classList.toggle("active", state.unseenFirst);
+      dom.btnToggleUnseen.setAttribute("aria-pressed", String(state.unseenFirst));
+      dom.btnToggleUnseen.textContent = state.unseenFirst ? "ON" : "OFF";
+    }
+    if (dom.seenStats) {
+      const seenCount = Object.keys(state.seenMap).length;
+      dom.seenStats.textContent = state.unseenFirst
+        ? `이미 지나간 기사는 뒤로 미룹니다 (읽음 ${seenCount}건)`
+        : `읽음 여부와 무관하게 정렬합니다 (읽음 ${seenCount}건)`;
+    }
+  }
+
   function renderInterestsDrawer() {
+    syncIncomingModeUi();
+    syncSettingsControlsUi();
+    renderSourcesToggleList();
+
     const reactions = Object.values(state.preferences.reactions || {});
     const likes = reactions.filter((r) => r === "like").length;
     const dislikes = reactions.filter((r) => r === "dislike").length;
     dom.interestStats.textContent = `좋아요 ${likes}건 · 덜보기(숨김) ${dislikes}건 반영 중`;
 
     const kwEntries = Object.entries(state.preferences.keywords || {});
-    const positive = kwEntries.filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]).slice(0, 18);
-    const negative = kwEntries.filter(([, v]) => v < 0).sort((a, b) => a[1] - b[1]).slice(0, 18);
+    const positive = kwEntries.filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]).slice(0, 20);
+    const negative = kwEntries.filter(([, v]) => v < 0).sort((a, b) => a[1] - b[1]).slice(0, 20);
 
     if (!positive.length && !negative.length) {
       dom.interestsBody.innerHTML = `
         <div class="empty-bookmarks">
-          아직 기록된 관심사가 없습니다.<br />
-          뉴스나 커뮤니티 이슈를 보며 <strong>좋아요 / 덜보기</strong>를 누르면<br />
-          자동으로 관심 키워드를 학습해 피드에 반영합니다.
+          아직 기록된 관심 키워드가 없습니다.<br />
+          위 입력창에 직접 추가하거나 <strong>좋아요 / 덜보기</strong>를 눌러보세요.
         </div>
       `;
       return;
@@ -1059,8 +1625,119 @@
     persistPreferences();
     renderInterestsDrawer();
     if (state.rawNews.length || state.rawCommunity.length) computeViewFromRaw();
-    showToast("관심사 기록과 숨긴 기사를 초기화했습니다");
+    showToast("관심사 기록·출처 설정·숨긴 기사를 초기화했습니다");
     fetch("/api/preferences/reset", { method: "POST" }).catch(() => {});
+  }
+
+  function setMaxAgeHours(hours) {
+    if (![0, 6, 24, 72].includes(hours) || hours === state.maxAgeHours) return;
+    state.maxAgeHours = hours;
+    try {
+      localStorage.setItem(STORAGE_KEYS.maxAgeHours, String(hours));
+    } catch {
+      // ignore
+    }
+    syncSettingsControlsUi();
+    if (state.rawNews.length || state.rawCommunity.length) computeViewFromRaw();
+    const label = hours === 0 ? "전체 기간" : hours === 72 ? "최근 3일" : `최근 ${hours}시간`;
+    showToast(`뉴스 기간 필터: ${label}`);
+  }
+
+  function toggleUnseenFirst() {
+    state.unseenFirst = !state.unseenFirst;
+    try {
+      localStorage.setItem(STORAGE_KEYS.unseenFirst, String(state.unseenFirst));
+    } catch {
+      // ignore
+    }
+    syncSettingsControlsUi();
+    if (state.rawNews.length || state.rawCommunity.length) computeViewFromRaw();
+    showToast(state.unseenFirst ? "안 본 뉴스를 먼저 보여줍니다" : "읽음 구분 없이 기본 순서로 표시합니다");
+  }
+
+  function clearSeenHistory() {
+    state.seenMap = {};
+    persistSeenMap();
+    syncSettingsControlsUi();
+    if (state.rawNews.length || state.rawCommunity.length) computeViewFromRaw();
+    showToast("읽음 기록을 초기화했습니다");
+  }
+
+  // --- In-App Auto-Updater (Android Bridge + Web Fallback) ---
+  window.__onUpdateStatus = function (payloadStr) {
+    let info;
+    try {
+      info = typeof payloadStr === "string" ? JSON.parse(payloadStr) : payloadStr;
+    } catch {
+      return;
+    }
+    if (!info || typeof info !== "object") return;
+    const status = info.status;
+    if (status === "checking") {
+      if (dom.updateStatusText) dom.updateStatusText.textContent = "GitHub 릴리즈에서 최신 버전을 확인 중...";
+    } else if (status === "available") {
+      state.availableUpdate = info;
+      if (dom.updateBanner) {
+        dom.updateBanner.textContent = `v${info.versionName} 새 업데이트 있음 · 탭하여 설치`;
+        dom.updateBanner.classList.remove("hidden");
+      }
+      if (dom.updateStatusText) {
+        dom.updateStatusText.textContent = `새 버전 v${info.versionName} 사용 가능 (현재 v${APP_VERSION_NAME})`;
+      }
+      if (dom.btnInstallUpdate) {
+        dom.btnInstallUpdate.textContent = `v${info.versionName} 다운로드 및 설치`;
+        dom.btnInstallUpdate.classList.remove("hidden");
+      }
+    } else if (status === "up_to_date") {
+      if (dom.updateBanner) dom.updateBanner.classList.add("hidden");
+      if (dom.btnInstallUpdate) dom.btnInstallUpdate.classList.add("hidden");
+      if (dom.updateStatusText) {
+        dom.updateStatusText.textContent = `최신 버전입니다 (v${info.currentVersion || APP_VERSION_NAME})`;
+      }
+      if (info.interactive) showToast("이미 최신 버전입니다");
+    } else if (status === "downloading") {
+      const pct = Number(info.progress || 0);
+      const txt = `업데이트 APK 다운로드 중... ${pct}%`;
+      if (dom.updateStatusText) dom.updateStatusText.textContent = txt;
+      if (dom.btnInstallUpdate) dom.btnInstallUpdate.textContent = txt;
+      if (dom.updateBanner) dom.updateBanner.textContent = txt;
+    } else if (status === "installing") {
+      if (dom.updateStatusText) dom.updateStatusText.textContent = "설치 화면을 여는 중... '업데이트'를 눌러 주세요";
+      if (dom.btnInstallUpdate) dom.btnInstallUpdate.textContent = "설치 창 열림";
+    } else if (status === "permission_required") {
+      showToast("설정을 켜신 뒤 다시 '설치' 버튼을 눌러 주세요");
+      if (dom.updateStatusText) {
+        dom.updateStatusText.textContent = "'이 출처의 앱 허용'을 켠 뒤 다시 설치를 눌러 주세요";
+      }
+    } else if (status === "error") {
+      if (dom.updateStatusText) {
+        dom.updateStatusText.textContent = `업데이트 확인 실패: ${info.message || "네트워크 오류"}`;
+      }
+      if (info.interactive) showToast("업데이트 확인에 실패했습니다");
+    }
+  };
+
+  function checkForUpdates(interactive = false) {
+    if (window.AndroidBridge && window.AndroidBridge.checkForUpdate) {
+      window.AndroidBridge.checkForUpdate(Boolean(interactive));
+      return;
+    }
+    if (interactive) {
+      if (dom.updateStatusText) {
+        dom.updateStatusText.textContent = `웹 프리뷰 v${APP_VERSION_NAME} (자동 업데이트는 안드로이드 앱에서 동작)`;
+      }
+      showToast("자동 업데이트는 안드로이드 APK에서 지원됩니다");
+    }
+  }
+
+  function installAvailableUpdate() {
+    if (!state.availableUpdate || !state.availableUpdate.apkUrl) {
+      checkForUpdates(true);
+      return;
+    }
+    if (window.AndroidBridge && window.AndroidBridge.downloadAndInstallUpdate) {
+      window.AndroidBridge.downloadAndInstallUpdate(state.availableUpdate.apkUrl);
+    }
   }
 
   function buildApiUrl(basePath) {
@@ -1080,6 +1757,7 @@
       const serverPrefs = await res.json();
       if ((serverPrefs.updatedAt || 0) > (state.preferences.updatedAt || 0)) {
         state.preferences = { ...emptyPreferences(), ...serverPrefs };
+        if (!Array.isArray(state.preferences.disabledSources)) state.preferences.disabledSources = [];
         persistPreferences();
       }
     } catch {
@@ -1097,9 +1775,7 @@
       dom.optIncomingBanner.classList.toggle("active", !isAppend);
       dom.optIncomingBanner.setAttribute("aria-checked", String(!isAppend));
     }
-    if (isAppend) {
-      dom.newBanner.classList.add("hidden");
-    }
+    if (isAppend) dom.newBanner.classList.add("hidden");
   }
 
   function setIncomingMode(nextMode) {
@@ -1128,6 +1804,8 @@
     const toAppend = [];
     for (const rawItem of freshCandidates) {
       if (isArticleDisliked(rawItem)) continue;
+      if (isSourceDisabled(rawItem.source)) continue;
+      if (!passesAgeFilter(rawItem)) continue;
       if (cat !== "all" && rawItem.category !== cat) continue;
       if (existingIds.has(rawItem.id)) continue;
       const tk = rawItem.topicKey || rawItem.id;
@@ -1136,6 +1814,7 @@
       const enriched = { ...rawItem };
       enriched.interestScore = scoreArticleLocal(enriched);
       enriched.reaction = state.preferences.reactions?.[enriched.id] || null;
+      enriched.isBreaking = isCurrentlyBreaking(enriched);
       existingIds.add(enriched.id);
       existingTopics.add(tk);
       state.newlyAddedIds.add(enriched.id);
@@ -1144,7 +1823,6 @@
 
     if (!toAppend.length) return 0;
 
-    // Queue normal items chronologically first, then demoted-topic items behind them
     toAppend.sort((a, b) => {
       const aDem = isTopicDemoted(a) ? 1 : 0;
       const bDem = isTopicDemoted(b) ? 1 : 0;
@@ -1157,8 +1835,7 @@
     toAppend.forEach((item, offset) => {
       const idx = startIdx + offset;
       state.items.push(item);
-      const slideEl = renderSlideCard(item, idx);
-      frag.appendChild(slideEl);
+      frag.appendChild(renderSlideCard(item, idx));
     });
     dom.feed.appendChild(frag);
 
@@ -1195,14 +1872,10 @@
       state.updatedAt = data.updatedAt || Math.floor(Date.now() / 1000);
       dom.newBanner.classList.add("hidden");
 
-      // In playlist-append mode during manual refresh, append newly arrived items to the back without interrupting playback
       if (forceRefresh && !forceRebuild && state.incomingMode === "append" && state.items.length > 0) {
         const added = appendFreshToQueue(freshInMode);
-        if (added > 0) {
-          showToast(`새 소식 +${added}건 재생목록 뒤에 추가됨`);
-        } else {
-          showToast("새로운 소식이 없습니다 (최신 상태)");
-        }
+        if (added > 0) showToast(`새 소식 +${added}건 재생목록 뒤에 추가됨`);
+        else showToast("새로운 소식이 없습니다 (최신 상태)");
         return;
       }
 
@@ -1243,7 +1916,6 @@
       const fresh = targetList.filter((it) => !state.knownIds.has(it.id));
       if (!fresh.length) return;
 
-      // Default mode: append newly arrived items silently to the back of the playlist queue
       if (state.incomingMode === "append") {
         [...nextNews, ...nextComm].forEach((it) => state.knownIds.add(it.id));
         state.rawNews = nextNews;
@@ -1256,7 +1928,6 @@
         return;
       }
 
-      // Optional banner mode: show clickable top banner
       const label = state.mode === "community" ? "커뮤니티 새 이슈" : "실시간 새 뉴스";
       dom.newBanner.textContent = `${label} +${fresh.length}건 도착 · 보기`;
       dom.newBanner.classList.remove("hidden");
@@ -1305,7 +1976,7 @@
     const delta = Math.min(200, now - state.lastFrameTime);
     state.lastFrameTime = now;
 
-    if (isEffectivelyRunning()) {
+    if (isEffectivelyRunning() && !state.ttsEnabled) {
       state.elapsedMs += delta;
       const totalMs = state.intervalSec * 1000;
       if (state.elapsedMs >= totalMs) {
@@ -1320,11 +1991,12 @@
 
   function bindFeedGestures() {
     dom.feed.addEventListener("pointerdown", (e) => {
-      if (e.target.closest("a, button")) return;
+      if (e.target.closest("a, button, input")) return;
       pointerStart = { x: e.clientX, y: e.clientY, time: Date.now() };
       clearTimeout(holdTimer);
       holdTimer = setTimeout(() => {
         state.holdPaused = true;
+        stopTts();
         dom.pauseIndicator.classList.remove("hidden");
         const activeSlide = dom.feed.querySelector(".news-slide.is-active");
         if (activeSlide) activeSlide.classList.add("is-paused");
@@ -1340,10 +2012,11 @@
         const activeSlide = dom.feed.querySelector(".news-slide.is-active");
         if (activeSlide) activeSlide.classList.toggle("is-paused", !isEffectivelyRunning());
         updateProgressVisuals();
+        if (state.ttsEnabled && isEffectivelyRunning()) speakActiveSlide();
         pointerStart = null;
         return;
       }
-      if (pointerStart && e && !e.target.closest("a, button")) {
+      if (pointerStart && e && !e.target.closest("a, button, input")) {
         const dx = Math.abs(e.clientX - pointerStart.x);
         const dy = Math.abs(e.clientY - pointerStart.y);
         const dt = Date.now() - pointerStart.time;
@@ -1382,25 +2055,41 @@
 
     dom.btnRefresh.addEventListener("click", () => fetchNews(true, true, false));
     dom.newBanner.addEventListener("click", () => fetchNews(false, true, true));
+    if (dom.updateBanner) dom.updateBanner.addEventListener("click", installAvailableUpdate);
     dom.btnAutoplay.addEventListener("click", () => setAutoplay(!state.autoplay));
     dom.btnInterval.addEventListener("click", cycleInterval);
+    if (dom.btnTts) dom.btnTts.addEventListener("click", toggleTts);
     dom.btnLike.addEventListener("click", () => sendReaction("like"));
     dom.btnDislike.addEventListener("click", () => sendReaction("dislike"));
     dom.btnTranslate.addEventListener("click", toggleCurrentTranslation);
     dom.btnSave.addEventListener("click", toggleCurrentBookmark);
+    if (dom.btnShare) dom.btnShare.addEventListener("click", shareCurrentArticle);
 
     dom.btnBookmarks.addEventListener("click", () => openDrawer("bookmarks"));
     dom.btnInterests.addEventListener("click", () => openDrawer("interests"));
     dom.btnResetInterests.addEventListener("click", resetInterests);
-    if (dom.btnApplyInterests) {
-      dom.btnApplyInterests.addEventListener("click", applyInterestsToFeed);
+    if (dom.btnApplyInterests) dom.btnApplyInterests.addEventListener("click", applyInterestsToFeed);
+    if (dom.optIncomingAppend) dom.optIncomingAppend.addEventListener("click", () => setIncomingMode("append"));
+    if (dom.optIncomingBanner) dom.optIncomingBanner.addEventListener("click", () => setIncomingMode("banner"));
+
+    document.querySelectorAll("[data-max-age]").forEach((btn) => {
+      btn.addEventListener("click", () => setMaxAgeHours(Number(btn.dataset.maxAge)));
+    });
+    if (dom.btnToggleUnseen) dom.btnToggleUnseen.addEventListener("click", toggleUnseenFirst);
+    if (dom.btnClearSeen) dom.btnClearSeen.addEventListener("click", clearSeenHistory);
+    if (dom.btnAddKwLike) dom.btnAddKwLike.addEventListener("click", () => addCustomKeyword(4.0));
+    if (dom.btnAddKwDislike) dom.btnAddKwDislike.addEventListener("click", () => addCustomKeyword(-4.0));
+    if (dom.inputCustomKw) {
+      dom.inputCustomKw.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          addCustomKeyword(4.0);
+        }
+      });
     }
-    if (dom.optIncomingAppend) {
-      dom.optIncomingAppend.addEventListener("click", () => setIncomingMode("append"));
-    }
-    if (dom.optIncomingBanner) {
-      dom.optIncomingBanner.addEventListener("click", () => setIncomingMode("banner"));
-    }
+    if (dom.btnCheckUpdate) dom.btnCheckUpdate.addEventListener("click", () => checkForUpdates(true));
+    if (dom.btnInstallUpdate) dom.btnInstallUpdate.addEventListener("click", installAvailableUpdate);
+
     document.querySelectorAll("[data-close-drawer]").forEach((el) => {
       el.addEventListener("click", closeAllDrawers);
     });
@@ -1408,7 +2097,6 @@
     dom.btnPrev.addEventListener("click", () => goToIndex(state.activeIndex - 1));
     dom.btnNext.addEventListener("click", () => goToIndex(state.activeIndex + 1));
 
-    // Delegate drawer external links to Android Chrome Custom Tabs when inside APK
     document.addEventListener("click", (ev) => {
       const a = ev.target.closest(".bookmark-item a");
       if (a && window.AndroidBridge && window.AndroidBridge.openExternalUrl) {
@@ -1418,6 +2106,7 @@
     });
 
     window.addEventListener("keydown", (e) => {
+      if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) return;
       if (state.openDrawer) {
         if (e.key === "Escape") closeAllDrawers();
         return;
@@ -1439,17 +2128,20 @@
         toggleCurrentTranslation();
       } else if (e.key === "s" || e.key === "S") {
         toggleCurrentBookmark();
+      } else if (e.key === "v" || e.key === "V") {
+        toggleTts();
       }
     });
 
     document.addEventListener("visibilitychange", () => {
       state.tabHidden = document.hidden;
+      if (document.hidden) stopTts();
+      else if (state.ttsEnabled && isEffectivelyRunning()) speakActiveSlide();
     });
 
     bindFeedGestures();
   }
 
-  // Android Native Bridge integrations
   let lastKeepScreenOn = null;
   function syncAndroidKeepScreenOn() {
     if (!window.AndroidBridge || !window.AndroidBridge.setKeepScreenOn) return;
@@ -1471,10 +2163,12 @@
   async function init() {
     updateBadges();
     syncIncomingModeUi();
+    syncSettingsControlsUi();
     renderCategoryStrip();
     bindEvents();
     await fetchServerPreferences();
     await fetchNews(false);
+    setTimeout(() => checkForUpdates(false), 2500);
     setInterval(pollLiveStream, LIVE_POLL_MS);
     setInterval(syncAndroidKeepScreenOn, 1000);
     syncAndroidKeepScreenOn();

@@ -198,6 +198,7 @@ class NewsEngine(context: Context) {
     private val initialLatch = CountDownLatch(1)
 
     private val translationCache = ConcurrentHashMap<String, String>()
+    private val summaryCache = ConcurrentHashMap<String, String>()
     @Volatile private var translationDirty = false
 
     private val prefsLock = Any()
@@ -206,6 +207,7 @@ class NewsEngine(context: Context) {
     private val categoryWeights = mutableMapOf<String, Double>()
     private val sourceWeights = mutableMapOf<String, Double>()
     private val dislikedTopics = mutableMapOf<String, Long>()
+    private val disabledSources = mutableSetOf<String>()
     private var prefsUpdatedAt: Long = 0L
 
     init {
@@ -538,6 +540,36 @@ class NewsEngine(context: Context) {
         }
     }
 
+    fun setKeyword(keyword: String, weight: Double): String {
+        val kw = keyword.trim().trimStart('#')
+        if (kw.isEmpty()) return getPreferencesJson()
+        synchronized(prefsLock) {
+            val v = round2(max(-15.0, min(15.0, weight)))
+            if (abs(v) < 0.05) keywordWeights.remove(kw)
+            else keywordWeights[kw] = v
+            prefsUpdatedAt = System.currentTimeMillis() / 1000L
+            savePreferencesLocked()
+            return JSONObject().apply {
+                put("ok", true)
+                put("preferences", buildPrefsJsonObject())
+            }.toString()
+        }
+    }
+
+    fun toggleSource(source: String, disabled: Boolean): String {
+        val src = source.trim()
+        if (src.isEmpty()) return getPreferencesJson()
+        synchronized(prefsLock) {
+            if (disabled) disabledSources.add(src) else disabledSources.remove(src)
+            prefsUpdatedAt = System.currentTimeMillis() / 1000L
+            savePreferencesLocked()
+            return JSONObject().apply {
+                put("ok", true)
+                put("preferences", buildPrefsJsonObject())
+            }.toString()
+        }
+    }
+
     fun removeKeyword(keyword: String): String {
         synchronized(prefsLock) {
             keywordWeights.remove(keyword)
@@ -557,6 +589,7 @@ class NewsEngine(context: Context) {
             categoryWeights.clear()
             sourceWeights.clear()
             dislikedTopics.clear()
+            disabledSources.clear()
             prefsUpdatedAt = System.currentTimeMillis() / 1000L
             savePreferencesLocked()
             return JSONObject().apply {
@@ -619,7 +652,136 @@ class NewsEngine(context: Context) {
         put("categories", JSONObject(categoryWeights as Map<*, *>))
         put("sources", JSONObject(sourceWeights as Map<*, *>))
         put("dislikedTopics", JSONObject(dislikedTopics as Map<*, *>))
+        put("disabledSources", JSONArray(disabledSources.toList()))
         put("updatedAt", prefsUpdatedAt)
+    }
+
+    // --- On-Device Free Extractive 3-Bullet Article Summarizer ---
+    fun summarizeArticleJson(url: String, title: String, lang: String): String {
+        val cleanUrl = url.trim()
+        if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) {
+            return """{"ok":false,"bullets":[],"lead":""}"""
+        }
+        summaryCache[cleanUrl]?.let { return it }
+
+        val body = httpGet(cleanUrl, 7000) ?: return """{"ok":false,"bullets":[],"lead":""}"""
+
+        var metaDesc = ""
+        val metaRegexes = listOf(
+            Regex("""<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+            Regex("""<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:description["']""", RegexOption.IGNORE_CASE),
+            Regex("""<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+            Regex("""<meta[^>]+content=["']([^"']+)["'][^>]+name=["']description["']""", RegexOption.IGNORE_CASE)
+        )
+        for (re in metaRegexes) {
+            val m = re.find(body)
+            if (m != null) {
+                val cand = cleanHtml(m.groupValues[1], 280)
+                if (cand.length >= 24) {
+                    metaDesc = cand
+                    break
+                }
+            }
+        }
+
+        val stripNoise = Regex(
+            """<(script|style|noscript|nav|header|footer|aside|form|iframe|svg)[^>]*>.*?</\1>""",
+            setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+        )
+        val cleaned = stripNoise.replace(body, " ")
+        val articleMatch = Regex("""<article[^>]*>(.*?)</article>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)).find(cleaned)
+        val region = if (articleMatch != null && articleMatch.groupValues[1].length > 200) articleMatch.groupValues[1] else cleaned
+
+        val rawParas = mutableListOf<String>()
+        val pRegex = Regex("""<p[^>]*>(.*?)</p>""", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+        pRegex.findAll(region).take(45).forEach { rawParas.add(it.groupValues[1]) }
+        if (rawParas.size < 2) {
+            val divRegex = Regex(
+                """<div[^>]+class="[^"]*(?:article|content|post_content|view_content|fr-view|document)[^"]*"[^>]*>(.*?)</div>""",
+                setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+            )
+            divRegex.findAll(cleaned).take(15).forEach { rawParas.add(it.groupValues[1]) }
+        }
+
+        val skipRe = Regex(
+            """(무단\s*전재|재배포\s*금지|저작권|구독하기|로그인|회원가입|댓글\s*\d+|광고|Copyright|All rights reserved|Subscribe|Sign up|Cookie|JavaScript|기자\s*=|뉴스레터)""",
+            RegexOption.IGNORE_CASE
+        )
+        val splitRe = Regex("""(?<=[.!?다요])\s+""")
+        val numRe = Regex("""\d+(?:%|억|만|조|원|달러|명|건|년|월|일|\.\d+)""")
+        val sentences = mutableListOf<String>()
+        val seenNorm = HashSet<String>()
+
+        for (p in rawParas) {
+            val txt = cleanHtml(p, 600)
+            if (txt.length < 22 || skipRe.containsMatchIn(txt)) continue
+            for (rawS in splitRe.split(txt)) {
+                val s = rawS.trim()
+                if (s.length < 22 || s.length > 220 || skipRe.containsMatchIn(s)) continue
+                val norm = NON_WORD_RE.replace(s.lowercase(Locale.ROOT), "").take(40)
+                if (!seenNorm.add(norm)) continue
+                sentences.add(s)
+                if (sentences.size >= 24) break
+            }
+            if (sentences.size >= 24) break
+        }
+
+        if (sentences.isEmpty() && metaDesc.isNotEmpty()) {
+            sentences.add(metaDesc)
+        }
+        if (sentences.isEmpty()) {
+            return """{"ok":false,"bullets":[],"lead":""}"""
+        }
+
+        val titleKws = extractKeywords(title, "").toSet()
+        data class ScoredSentence(val score: Double, val idx: Int, val text: String)
+        val scored = sentences.mapIndexed { idx, s ->
+            val sKws = extractKeywords(s, "").toSet()
+            val overlap = titleKws.intersect(sKws).size
+            val posBonus = when {
+                idx == 0 -> 2.4
+                idx == 1 -> 1.5
+                idx <= 4 -> 0.7
+                else -> 0.0
+            }
+            val numBonus = if (numRe.containsMatchIn(s)) 0.8 else 0.0
+            val quoteBonus = if (s.contains('"') || s.contains('“') || s.contains('\'')) 0.5 else 0.0
+            val lenBonus = if (s.length in 40..155) 0.6 else 0.0
+            ScoredSentence(overlap * 1.9 + posBonus + numBonus + quoteBonus + lenBonus, idx, s)
+        }
+
+        var bullets = scored.sortedByDescending { it.score }.take(3).sortedBy { it.idx }.map { it.text }
+        var translated = false
+        val needsTr = lang == "en" || bullets.none { HAS_KO_RE.containsMatchIn(it) }
+        if (needsTr && bullets.isNotEmpty()) {
+            val joined = bullets.joinToString("\n@@@@@\n")
+            val (trJoined, okBatch) = translateEnToKo(joined)
+            val batchParts = if (okBatch) Regex("""\s*@{4,6}\s*""").split(trJoined).map { it.trim() } else emptyList()
+            if (batchParts.size == bullets.size && batchParts.all { it.isNotEmpty() }) {
+                bullets = batchParts
+                translated = true
+            } else {
+                val newList = mutableListOf<String>()
+                for (b in bullets) {
+                    val (tr, ok) = translateEnToKo(b)
+                    newList.add(tr)
+                    if (ok) translated = true
+                }
+                bullets = newList
+            }
+            if (translated) saveTranslationCache()
+        }
+
+        val outJson = JSONObject().apply {
+            put("ok", true)
+            put("bullets", JSONArray(bullets))
+            put("lead", bullets.firstOrNull() ?: metaDesc)
+            put("translated", translated)
+        }.toString()
+
+        if (summaryCache.size > 300) summaryCache.clear()
+        summaryCache[cleanUrl] = outJson
+        return outJson
     }
 
     // --- RSS / Atom Fetcher ---
@@ -659,8 +821,9 @@ class NewsEngine(context: Context) {
                                     val txt = safeNextText(parser)
                                     if (link.isEmpty()) link = (href ?: txt).trim()
                                 }
-                                tag == "description" || tag == "summary" || tag == "content" -> {
-                                    if (desc.isEmpty()) desc = safeNextText(parser)
+                                tag == "description" || tag == "summary" || tag == "content" || tag == "content:encoded" -> {
+                                    val txt = safeNextText(parser)
+                                    if (txt.length > desc.length + 40 || desc.isEmpty()) desc = txt
                                 }
                                 tag == "pubdate" || tag == "published" || tag == "updated" -> {
                                     if (pubDate.isEmpty()) pubDate = safeNextText(parser)
@@ -689,7 +852,7 @@ class NewsEngine(context: Context) {
                         if ((tag == "item" || tag == "entry") && insideItem) {
                             insideItem = false
                             val cleanTitle = cleanHtml(title, 160)
-                            var cleanSum = cleanHtml(desc, 240)
+                            var cleanSum = cleanHtml(desc, 300)
                             if (cleanSum == cleanTitle) cleanSum = ""
 
                             if (cleanTitle.isNotEmpty() && link.isNotEmpty()) {
@@ -704,8 +867,9 @@ class NewsEngine(context: Context) {
                                     bestImg = bestImg.replace("/ace/standard/240/", "/ace/standard/800/")
                                 }
 
+                                val ageSec = max(0L, nowSec - pubSec)
                                 val isBreaking = itemType == "news" &&
-                                    (BREAKING_RE.containsMatchIn(cleanTitle) || (nowSec - pubSec <= 1800))
+                                    (ageSec <= 1800L || (ageSec <= 10800L && BREAKING_RE.containsMatchIn(cleanTitle)))
                                 val id = sha1Hex("$link|$cleanTitle").take(12)
 
                                 result.add(
@@ -878,6 +1042,7 @@ class NewsEngine(context: Context) {
             val raw = cleanHtml(inner, 160)
             if (raw.length < 10 || raw.contains("공지") || raw.contains("이용규칙")) continue
             var title = CLIEN_TIME_SUFFIX_RE.replace(raw, "").trim()
+            title = CLIEN_YMD_SUFFIX_RE.replace(title, "").trim()
             title = CLIEN_DATE_SUFFIX_RE.replace(title, "").trim()
             title = LEADING_DIGITS_RE.replace(title, "").trim()
             title = TRAILING_DIGITS_RE.replace(title, "").trim()
@@ -1248,6 +1413,7 @@ class NewsEngine(context: Context) {
         }
         var norm = decoded.replace(WHITESPACE_RE, " ").trim()
         norm = YONHAP_BYLINE_RE.replace(norm, "").trim()
+        norm = BOILERPLATE_RE.replace(norm, "").trim()
         if (norm.length > maxLen) {
             val cut = norm.substring(0, maxLen).substringBeforeLast(" ", norm.substring(0, maxLen))
                 .trimEnd(' ', ',', '.', ';', ':', '·')
@@ -1323,6 +1489,12 @@ class NewsEngine(context: Context) {
                 obj.optJSONObject("categories")?.let { m -> m.keys().forEach { k -> categoryWeights[k] = m.optDouble(k) } }
                 obj.optJSONObject("sources")?.let { m -> m.keys().forEach { k -> sourceWeights[k] = m.optDouble(k) } }
                 obj.optJSONObject("dislikedTopics")?.let { m -> m.keys().forEach { k -> dislikedTopics[k] = m.optLong(k) } }
+                obj.optJSONArray("disabledSources")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val s = arr.optString(i).trim()
+                        if (s.isNotEmpty()) disabledSources.add(s)
+                    }
+                }
                 prefsUpdatedAt = obj.optLong("updatedAt", 0L)
             } catch (_: Throwable) {
             }
@@ -1405,7 +1577,11 @@ class NewsEngine(context: Context) {
         private val IMG_SRC_RE = Regex("""<img[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
         private val IMAGE_EXT_RE = Regex("""\.(jpe?g|png|webp)(\?|$)""", RegexOption.IGNORE_CASE)
         private val YONHAP_BYLINE_RE = Regex("""^\([^)]*연합뉴스\)\s*[^=]{0,30}=\s*""")
-        private val BREAKING_RE = Regex("""(\[속보]|\[긴급]|\[1보]|\[2보]|\[종합]|\bbreaking\b|\blive updates?\b|\burgent\b)""", RegexOption.IGNORE_CASE)
+        private val BOILERPLATE_RE = Regex(
+            """(무단\s*전재.*$|저작권\s*법.*$|ⓒ\s*\S+.*$|\[사진\s*=[^]]*]|\[영상\s*=[^]]*]|Read more\.?$|Continue reading\.?$)""",
+            RegexOption.IGNORE_CASE
+        )
+        private val BREAKING_RE = Regex("""(\[속보]|\[긴급]|\[1보]|\[2보]|\bbreaking\b|\burgent\b)""", RegexOption.IGNORE_CASE)
         private val NON_WORD_RE = Regex("""[\W_]+""")
         private val TOKEN_RE = Regex("""[가-힣]{2,}|[A-Za-z][A-Za-z0-9]{1,}""")
         private val KO_ONLY_RE = Regex("""^[가-힣]+$""")
@@ -1413,6 +1589,7 @@ class NewsEngine(context: Context) {
         private val ARCA_META_RE = Regex("""^(\d+시간전|\d+분전|\d{2}:\d{2})""")
         private val TRAILING_COMMENT_RE = Regex("""\s*\[(\d+)]\s*$""")
         private val CLIEN_TIME_SUFFIX_RE = Regex("""\s+\d{2}:\d{2}\s+.*$""")
+        private val CLIEN_YMD_SUFFIX_RE = Regex("""\s+\d{2}-\d{2}-\d{2}\s+.*$""")
         private val CLIEN_DATE_SUFFIX_RE = Regex("""\s+\d{2}-\d{2}\s+.*$""")
         private val LEADING_DIGITS_RE = Regex("""^\d{1,3}\s+""")
         private val TRAILING_DIGITS_RE = Regex("""(?:\s+\d{1,4})+\s*$""")
