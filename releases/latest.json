@@ -1,7 +1,7 @@
 {
-  "versionCode": 5,
-  "versionName": "1.4.0",
-  "apkUrl": "https://raw.githubusercontent.com/kises3kiss-lgtm/news-shorts/main/releases/NewsShorts-v1.4.0.apk",
-  "releaseUrl": "https://github.com/kises3kiss-lgtm/news-shorts/releases/tag/v1.4.0",
-  "notes": "본문 3줄 핵심요약(외신 자동번역), 뉴스 기간 필터(6h/24h/3일/전체), 속보 3시간 제한, 안 본 뉴스 먼저 보기, 키워드 직접 등록 & 출처 ON/OFF, 무료 TTS 음성 듣기, 덜보기 실행 취소, 기사 공유, GitHub 인앱 원터치 자동 업데이트"
+  "versionCode": 6,
+  "versionName": "1.5.0",
+  "apkUrl": "https://raw.githubusercontent.com/kises3kiss-lgtm/news-shorts/main/releases/NewsShorts-v1.5.0.apk",
+  "releaseUrl": "https://github.com/kises3kiss-lgtm/news-shorts/releases/tag/v1.5.0",
+  "notes": "2단계 초고속 웹 뉴스 수집(3시간 이상 오래된 캐시 자동 폐기), 웹 최신 뉴스 일괄 업데이트 버튼 추가, 뒤로 스크롤 시 이미지 짤림 및 프레임 드랍 완벽 개선"
 }

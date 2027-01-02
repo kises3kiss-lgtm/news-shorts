@@ -41,6 +41,7 @@ body {
 }
 
 .ambient-bg {
+  display: none;
   position: fixed;
   inset: -40px;
   z-index: 0;
@@ -93,10 +94,11 @@ body {
 
 .progress-fill {
   height: 100%;
-  width: 0%;
+  width: 100%;
   background: var(--crimson);
+  transform: scaleX(0);
   transform-origin: left center;
-  will-change: width;
+  will-change: transform;
 }
 
 /* Top Overlay HUD */
@@ -324,9 +326,9 @@ body {
   height: 100%;
   overflow-y: scroll;
   scroll-snap-type: y mandatory;
-  scroll-behavior: smooth;
   scrollbar-width: none;
   overscroll-behavior-y: contain;
+  -webkit-overflow-scrolling: touch;
 }
 
 .feed-container::-webkit-scrollbar {
@@ -338,6 +340,7 @@ body {
   position: relative;
   width: 100%;
   height: 100%;
+  min-height: 100%;
   scroll-snap-align: start;
   scroll-snap-stop: always;
   overflow: hidden;
@@ -345,6 +348,7 @@ body {
   flex-direction: column;
   justify-content: flex-end;
   background-color: #12141a;
+  contain: layout style paint;
 }
 
 .slide-media {
@@ -352,20 +356,15 @@ body {
   inset: 0;
   z-index: 1;
   overflow: hidden;
+  background-color: #12141a;
 }
 
 .slide-img {
+  display: block;
   width: 100%;
   height: 100%;
   object-fit: cover;
-  object-position: center 25%;
-  transform: scale(1);
-  transition: transform 10s linear;
-  will-change: transform;
-}
-
-.news-slide.is-active:not(.is-paused) .slide-img {
-  transform: scale(1.06);
+  object-position: center 22%;
 }
 
 .slide-fallback {
@@ -569,9 +568,8 @@ body {
   gap: 5px;
   padding: 7.5px 12px;
   border-radius: 8px;
-  border: 1px solid rgba(245, 244, 240, 0.18);
-  background: rgba(245, 244, 240, 0.1);
-  backdrop-filter: blur(8px);
+  border: 1px solid rgba(245, 244, 240, 0.2);
+  background: rgba(16, 18, 22, 0.78);
   color: var(--text-primary);
   text-decoration: none;
   font-size: 12px;
@@ -597,8 +595,8 @@ body {
 }
 
 .cluster-btn {
-  background: rgba(245, 158, 11, 0.15);
-  border-color: rgba(245, 158, 11, 0.35);
+  background: rgba(45, 30, 8, 0.82);
+  border-color: rgba(245, 158, 11, 0.42);
   color: #fde68a;
 }
 
@@ -630,9 +628,8 @@ body {
   width: 40px;
   height: 40px;
   border-radius: 999px;
-  border: 1px solid rgba(245, 244, 240, 0.16);
-  background: var(--surface-glass);
-  backdrop-filter: blur(12px);
+  border: 1px solid rgba(245, 244, 240, 0.18);
+  background: rgba(14, 16, 20, 0.82);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1317,8 +1314,34 @@ body {
   }
 }
 
+.web-refresh-btn {
+  background: rgba(14, 165, 233, 0.22);
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #e0f2fe;
+}
+
+.web-refresh-btn:hover {
+  background: rgba(14, 165, 233, 0.34);
+}
+
+.empty-refresh-btn {
+  margin-top: 8px;
+  padding: 10px 18px;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 189, 248, 0.5);
+  background: rgba(14, 165, 233, 0.24);
+  color: #e0f2fe;
+  font-size: 13px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
 /* Desktop Theater Presentation */
 @media (min-width: 700px) {
+  .ambient-bg {
+    display: block;
+  }
+
   .shorts-stage {
     width: min(430px, 92vw);
     height: min(92dvh, 850px);

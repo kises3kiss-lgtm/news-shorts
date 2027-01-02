@@ -195,6 +195,8 @@ class NewsEngine(context: Context) {
     private var communityArticles: List<NewsArticle> = emptyList()
     private var updatedAt: Long = 0L
     @Volatile private var refreshing: Boolean = false
+    @Volatile private var translating: Boolean = false
+    @Volatile private var currentRefreshLatch: CountDownLatch? = null
     private val initialLatch = CountDownLatch(1)
 
     private val translationCache = ConcurrentHashMap<String, String>()
@@ -229,7 +231,7 @@ class NewsEngine(context: Context) {
                 refresh()
             } catch (_: Throwable) {
             }
-        }, 65, 65, TimeUnit.SECONDS)
+        }, 75, 75, TimeUnit.SECONDS)
     }
 
     fun shutdown() {
@@ -238,12 +240,33 @@ class NewsEngine(context: Context) {
         translatePool.shutdownNow()
     }
 
-    fun refresh() {
+    fun refresh(waitIfInFlight: Boolean = true) {
+        val existingLatch: CountDownLatch?
+        val myLatch: CountDownLatch?
         synchronized(dataLock) {
-            if (refreshing) return
-            refreshing = true
+            if (refreshing) {
+                existingLatch = currentRefreshLatch
+                myLatch = null
+            } else {
+                refreshing = true
+                myLatch = CountDownLatch(1)
+                currentRefreshLatch = myLatch
+                existingLatch = null
+            }
         }
+
+        if (existingLatch != null) {
+            if (waitIfInFlight) {
+                try {
+                    existingLatch.await(16, TimeUnit.SECONDS)
+                } catch (_: InterruptedException) {
+                }
+            }
+            return
+        }
+
         try {
+            // Phase 1: Fast parallel live web fetch across all 31 news RSS + 9 community sources (~2-4s)
             val newsFutures = NEWS_FEEDS.map { spec ->
                 feedPool.submit(Callable { fetchRssFeed(spec, "news") })
             }
@@ -262,7 +285,7 @@ class NewsEngine(context: Context) {
             val rawNews = mutableListOf<NewsArticle>()
             for (f in newsFutures) {
                 try {
-                    rawNews.addAll(f.get(12, TimeUnit.SECONDS))
+                    rawNews.addAll(f.get(10, TimeUnit.SECONDS))
                 } catch (_: Throwable) {
                 }
             }
@@ -270,7 +293,7 @@ class NewsEngine(context: Context) {
             val rawComm = mutableListOf<NewsArticle>()
             for (f in commFutures) {
                 try {
-                    rawComm.addAll(f.get(12, TimeUnit.SECONDS))
+                    rawComm.addAll(f.get(10, TimeUnit.SECONDS))
                 } catch (_: Throwable) {
                 }
             }
@@ -283,34 +306,94 @@ class NewsEngine(context: Context) {
             val krComm = uniqueComm.filter { it.lang == "ko" }.take(55)
             val enComm = uniqueComm.filter { it.lang == "en" }.take(35)
 
-            // Batch-translate EN news + EN community posts gently to prevent 429
-            translateBatchArticles(enNews + enComm)
-            saveTranslationCache()
+            // Apply already-cached translations immediately (0ms network wait)
+            applyCachedTranslationsOnly(enNews + enComm)
 
-            val allNews = (krNews + enNews).map { item ->
+            val phase1News = clusterByTopic((krNews + enNews).map { item ->
                 item.keywords = extractKeywords(item.title, item.summary)
                 item
-            }
-            val clusteredNews = if (allNews.isNotEmpty()) clusterByTopic(allNews) else emptyList()
-
-            val allComm = (krComm + enComm).map { item ->
+            })
+            val phase1Comm = clusterByTopic((krComm + enComm).map { item ->
                 item.keywords = extractKeywords(item.title, item.summary)
                 item
-            }
-            val clusteredComm = if (allComm.isNotEmpty()) clusterByTopic(allComm) else emptyList()
+            })
 
             synchronized(dataLock) {
-                if (clusteredNews.isNotEmpty()) newsArticles = clusteredNews
-                if (clusteredComm.isNotEmpty()) communityArticles = clusteredComm
+                if (phase1News.isNotEmpty()) newsArticles = phase1News
+                if (phase1Comm.isNotEmpty()) communityArticles = phase1Comm
                 updatedAt = System.currentTimeMillis() / 1000L
             }
-            if (clusteredNews.isNotEmpty() || clusteredComm.isNotEmpty()) {
+            if (phase1News.isNotEmpty() || phase1Comm.isNotEmpty()) {
                 saveLastFeedCache(newsArticles, communityArticles)
+            }
+
+            // Release waiters immediately after Phase 1 so user gets fresh news in ~2-4s!
+            synchronized(dataLock) {
+                refreshing = false
+            }
+            myLatch?.countDown()
+
+            // Phase 2: Translate remaining uncached EN articles asynchronously without blocking UI
+            val needsTr = (enNews + enComm).any { !it.translated }
+            if (needsTr && !translating) {
+                translatePool.submit {
+                    translating = true
+                    try {
+                        val enNewsCopy = enNews.map { it.copy() }
+                        val enCommCopy = enComm.map { it.copy() }
+                        translateBatchArticles(enNewsCopy + enCommCopy)
+                        saveTranslationCache()
+
+                        val fullNews = clusterByTopic((krNews.map { it.copy() } + enNewsCopy).map { item ->
+                            item.keywords = extractKeywords(item.title, item.summary)
+                            item
+                        })
+                        val fullComm = clusterByTopic((krComm.map { it.copy() } + enCommCopy).map { item ->
+                            item.keywords = extractKeywords(item.title, item.summary)
+                            item
+                        })
+                        synchronized(dataLock) {
+                            if (fullNews.isNotEmpty()) newsArticles = fullNews
+                            if (fullComm.isNotEmpty()) communityArticles = fullComm
+                            updatedAt = System.currentTimeMillis() / 1000L
+                        }
+                        if (fullNews.isNotEmpty() || fullComm.isNotEmpty()) {
+                            saveLastFeedCache(newsArticles, communityArticles)
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        translating = false
+                    }
+                }
             }
         } finally {
             synchronized(dataLock) {
                 refreshing = false
+                if (currentRefreshLatch === myLatch) currentRefreshLatch = null
             }
+            myLatch?.countDown()
+        }
+    }
+
+    private fun applyCachedTranslationsOnly(items: List<NewsArticle>) {
+        for (it in items) {
+            if (it.lang != "en") continue
+            val tKey = sha1Hex(it.originalTitle).take(16)
+            val trT = translationCache[tKey]
+            var ok = false
+            if (trT != null) {
+                it.title = trT
+                ok = true
+            }
+            if (it.originalSummary.isNotBlank() && !HAS_KO_RE.containsMatchIn(it.originalSummary)) {
+                val sKey = sha1Hex(it.originalSummary).take(16)
+                val trS = translationCache[sKey]
+                if (trS != null) {
+                    it.summary = trS
+                    ok = true
+                }
+            }
+            if (ok) it.translated = true
         }
     }
 
@@ -353,7 +436,7 @@ class NewsEngine(context: Context) {
     ): String {
         if (newsArticles.isEmpty() && communityArticles.isEmpty()) {
             try {
-                initialLatch.await(12, TimeUnit.SECONDS)
+                initialLatch.await(15, TimeUnit.SECONDS)
             } catch (_: InterruptedException) {
             }
         }
@@ -825,7 +908,7 @@ class NewsEngine(context: Context) {
                                     val txt = safeNextText(parser)
                                     if (txt.length > desc.length + 40 || desc.isEmpty()) desc = txt
                                 }
-                                tag == "pubdate" || tag == "published" || tag == "updated" -> {
+                                tag == "pubdate" || tag == "published" || tag == "updated" || tag == "dc:date" -> {
                                     if (pubDate.isEmpty()) pubDate = safeNextText(parser)
                                 }
                                 tag.contains("thumbnail") || tag.contains("content") || tag == "enclosure" -> {
@@ -1512,6 +1595,11 @@ class NewsEngine(context: Context) {
         try {
             if (!lastFeedFile.exists()) return
             val obj = JSONObject(lastFeedFile.readText(Charsets.UTF_8))
+            val cacheTs = obj.optLong("updatedAt", 0L)
+            val nowSec = System.currentTimeMillis() / 1000L
+            // Do not load stale multi-hour cache (prevents showing 2 stale items on reopen after days)
+            if (cacheTs <= 0L || (nowSec - cacheTs) > 10800L) return
+
             val nArr = obj.optJSONArray("news")
             val cArr = obj.optJSONArray("community")
             val loadedNews = mutableListOf<NewsArticle>()
@@ -1526,7 +1614,7 @@ class NewsEngine(context: Context) {
                 synchronized(dataLock) {
                     newsArticles = loadedNews
                     communityArticles = loadedComm
-                    updatedAt = obj.optLong("updatedAt", System.currentTimeMillis() / 1000L)
+                    updatedAt = cacheTs
                 }
             }
         } catch (_: Throwable) {
@@ -1574,7 +1662,7 @@ class NewsEngine(context: Context) {
 
         private val TAG_RE = Regex("<[^>]+>")
         private val WHITESPACE_RE = Regex("\\s+")
-        private val IMG_SRC_RE = Regex("""<img[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+        private val IMG_SRC_RE = Regex("""<img[^>]+src=["']?(https?://[^"'\s>]+)["']?""", RegexOption.IGNORE_CASE)
         private val IMAGE_EXT_RE = Regex("""\.(jpe?g|png|webp)(\?|$)""", RegexOption.IGNORE_CASE)
         private val YONHAP_BYLINE_RE = Regex("""^\([^)]*연합뉴스\)\s*[^=]{0,30}=\s*""")
         private val BOILERPLATE_RE = Regex(
@@ -1596,9 +1684,14 @@ class NewsEngine(context: Context) {
 
         private val DATE_PATTERNS = listOf(
             "EEE, dd MMM yyyy HH:mm:ss Z",
+            "EEE, d MMM yyyy HH:mm:ss Z",
+            "EEE, dd MMM yyyy HH:mm:ss XXX",
+            "EEE, d MMM yyyy HH:mm:ss XXX",
             "EEE, dd MMM yyyy HH:mm:ss zzz",
+            "EEE, d MMM yyyy HH:mm:ss zzz",
             "yyyy-MM-dd'T'HH:mm:ss'Z'",
             "yyyy-MM-dd'T'HH:mm:ssXXX",
+            "yyyy-MM-dd'T'HH:mm:ssZ",
             "yyyy-MM-dd'T'HH:mm:ss.SSSXXX",
             "yyyy-MM-dd HH:mm:ss"
         )

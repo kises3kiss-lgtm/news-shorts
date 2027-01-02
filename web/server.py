@@ -726,7 +726,11 @@ class NewsAggregator:
                     desc_a = (item.findtext("description") or "").strip()
                     desc_b = (item.findtext("{http://purl.org/rss/1.0/modules/content/}encoded") or "").strip()
                     raw_desc = desc_b if len(desc_b) > len(desc_a) + 40 else (desc_a or desc_b)
-                    pub_str = (item.findtext("pubDate") or "").strip()
+                    pub_str = (
+                        item.findtext("pubDate")
+                        or item.findtext("{http://purl.org/dc/elements/1.1/}date")
+                        or ""
+                    ).strip()
 
                 title = clean_html(raw_title, max_len=160)
                 summary = clean_html(raw_desc, max_len=300)
@@ -1516,7 +1520,7 @@ class NewsShortsHandler(BaseHTTPRequestHandler):
             self._send_json(AGGREGATOR.summarize_article(url, title, lang))
             return
         if parsed.path == "/api/app-info":
-            self._send_json({"versionCode": 5, "versionName": "1.4.0", "isAndroid": False})
+            self._send_json({"versionCode": 6, "versionName": "1.5.0", "isAndroid": False})
             return
         if parsed.path == "/api/preferences":
             self._send_json(PREFS.get())

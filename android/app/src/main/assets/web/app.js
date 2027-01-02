@@ -1,8 +1,8 @@
 (() => {
   "use strict";
 
-  const APP_VERSION_NAME = "1.4.0";
-  const APP_VERSION_CODE = 5;
+  const APP_VERSION_NAME = "1.5.0";
+  const APP_VERSION_CODE = 6;
   const INTERVAL_PRESETS = [5, 8, 12, 15, 20];
   const RING_CIRCUMFERENCE = 119.38;
   const LIVE_POLL_MS = 45_000;
@@ -219,6 +219,7 @@
     interestsBody: document.getElementById("interests-body"),
     btnResetInterests: document.getElementById("btn-reset-interests"),
     btnApplyInterests: document.getElementById("btn-apply-interests"),
+    btnWebBatchUpdate: document.getElementById("btn-web-batch-update"),
     optIncomingAppend: document.getElementById("opt-incoming-append"),
     optIncomingBanner: document.getElementById("opt-incoming-banner"),
     seenStats: document.getElementById("seen-stats"),
@@ -848,24 +849,32 @@
     });
   }
 
+  let activeSlideEl = null;
+  let lastAutoplayLabelText = "";
+
   function renderFeed(resetScroll = true) {
     if (slideObserver) slideObserver.disconnect();
     dom.feed.innerHTML = "";
+    activeSlideEl = null;
     stopTts();
 
     if (!state.items.length) {
-      let emptySub = "오른쪽 상단 새로고침 버튼을 누르거나 다른 분야를 선택해 보세요.";
+      let emptySub = "아래 버튼을 눌러 웹에서 최신 뉴스를 일괄 조회해 보세요.";
       if (state.mode === "community" && activeCategory() === "reddit") {
-        emptySub = "현재 네트워크에서 레딧 응답이 제한되었거나 로딩 중입니다. 잠시 후 새로고침해 주세요.";
+        emptySub = "현재 네트워크에서 레딧 응답이 제한되었거나 로딩 중입니다. 잠시 후 다시 조회해 주세요.";
       } else if (state.maxAgeHours > 0) {
-        emptySub = `최근 ${state.maxAgeHours}시간 이내 기사가 없습니다. 설정에서 기간 필터를 넓혀 보세요.`;
+        const totalInMode = state.mode === "community" ? state.rawCommunity.length : state.rawNews.length;
+        emptySub = `수집된 ${totalInMode}건 중 최근 ${state.maxAgeHours}시간 조건에 맞는 항목이 없습니다. 웹 일괄 업데이트를 누르거나 기간 필터를 넓혀 보세요.`;
       }
       dom.feed.innerHTML = `
         <div class="loading-slide">
           <p class="loading-title">표시할 항목이 없습니다</p>
           <p class="loading-sub">${escapeHtml(emptySub)}</p>
+          <button id="btn-empty-web-refresh" class="empty-refresh-btn" type="button">웹에서 최신 뉴스 일괄 업데이트</button>
         </div>
       `;
+      const emptyBtn = document.getElementById("btn-empty-web-refresh");
+      if (emptyBtn) emptyBtn.addEventListener("click", runFullWebBatchUpdate);
       dom.slideCounter.textContent = "0 / 0";
       syncRailForActiveSlide();
       return;
@@ -891,14 +900,14 @@
             best = entry;
           }
         }
-        if (best && best.intersectionRatio >= 0.55) {
+        if (best && best.intersectionRatio >= 0.6) {
           const idx = Number(best.target.dataset.index);
           if (!Number.isNaN(idx) && idx !== state.activeIndex) {
             onActiveIndexChanged(idx);
           }
         }
       },
-      { root: dom.feed, threshold: [0.55, 0.75] }
+      { root: dom.feed, threshold: [0.6, 0.85] }
     );
 
     dom.feed.querySelectorAll(".news-slide").forEach((el) => slideObserver.observe(el));
@@ -916,18 +925,25 @@
     clearTimeout(state.seenTimer);
     clearTimeout(state.ttsNextTimer);
 
-    const slides = dom.feed.querySelectorAll(".news-slide");
-    slides.forEach((el, idx) => {
-      const active = idx === index;
-      el.classList.toggle("is-active", active);
-      el.classList.toggle("is-paused", !isEffectivelyRunning());
-    });
+    // O(1) class toggle — never iterate 175 DOM slides during touch scrolling
+    const nextEl = dom.feed.children[index] || null;
+    if (activeSlideEl && activeSlideEl !== nextEl) {
+      activeSlideEl.classList.remove("is-active");
+    }
+    if (nextEl && nextEl.classList.contains("news-slide")) {
+      nextEl.classList.add("is-active");
+      nextEl.classList.toggle("is-paused", !isEffectivelyRunning());
+      activeSlideEl = nextEl;
+    }
 
     const item = state.items[index];
-    if (item && item.image) {
-      dom.ambientBg.style.backgroundImage = `url("${item.image.replace(/"/g, '\\"')}")`;
-    } else {
-      dom.ambientBg.style.backgroundImage = "none";
+    // Skip ambient background blur updates on mobile (< 700px) where it is hidden behind fullscreen cards
+    if (window.innerWidth >= 700) {
+      if (item && item.image) {
+        dom.ambientBg.style.backgroundImage = `url("${item.image.replace(/"/g, '\\"')}")`;
+      } else {
+        dom.ambientBg.style.backgroundImage = "none";
+      }
     }
 
     if (item) {
@@ -1004,17 +1020,21 @@
   function updateProgressVisuals() {
     const totalMs = state.intervalSec * 1000;
     const ratio = state.autoplay && !state.ttsEnabled ? Math.min(1, state.elapsedMs / totalMs) : 0;
-    dom.progressFill.style.width = `${(ratio * 100).toFixed(2)}%`;
+    // GPU-composited scaleX — zero layout reflow on 60/120fps frames
+    dom.progressFill.style.transform = `scaleX(${ratio.toFixed(4)})`;
 
     const offset = RING_CIRCUMFERENCE * (1 - ratio);
-    dom.ringProgress.style.strokeDashoffset = `${offset.toFixed(2)}`;
+    dom.ringProgress.style.strokeDashoffset = `${offset.toFixed(1)}`;
 
-    if (!state.autoplay) dom.autoplayLabel.textContent = "정지";
-    else if (state.holdPaused) dom.autoplayLabel.textContent = "잠깐멈춤";
-    else if (state.ttsEnabled) dom.autoplayLabel.textContent = "음성";
-    else {
-      const remain = Math.max(1, Math.ceil((totalMs - state.elapsedMs) / 1000));
-      dom.autoplayLabel.textContent = `${remain}초`;
+    let nextLabel;
+    if (!state.autoplay) nextLabel = "정지";
+    else if (state.holdPaused) nextLabel = "잠깐멈춤";
+    else if (state.ttsEnabled) nextLabel = "음성";
+    else nextLabel = `${Math.max(1, Math.ceil((totalMs - state.elapsedMs) / 1000))}초`;
+
+    if (nextLabel !== lastAutoplayLabelText) {
+      lastAutoplayLabelText = nextLabel;
+      dom.autoplayLabel.textContent = nextLabel;
     }
   }
 
@@ -1851,6 +1871,9 @@
     return toAppend.length;
   }
 
+  let startupSyncTimer = null;
+  let startupSyncTries = 0;
+
   async function fetchNews(forceRefresh = false, markIncomingNew = false, forceRebuild = false) {
     dom.btnRefresh.classList.add("spinning");
     try {
@@ -1867,19 +1890,28 @@
       const freshInMode = targetList.filter((it) => !state.knownIds.has(it.id));
       allIncoming.forEach((it) => state.knownIds.add(it.id));
 
+      const prevUpdatedAt = state.updatedAt;
       state.rawNews = nextNews;
       state.rawCommunity = nextComm;
       state.updatedAt = data.updatedAt || Math.floor(Date.now() / 1000);
       dom.newBanner.classList.add("hidden");
 
-      if (forceRefresh && !forceRebuild && state.incomingMode === "append" && state.items.length > 0) {
+      const dataWasStale = prevUpdatedAt > 0 && (state.updatedAt - prevUpdatedAt) > 600;
+      const shouldAppendOnly =
+        forceRefresh &&
+        !forceRebuild &&
+        !dataWasStale &&
+        state.incomingMode === "append" &&
+        state.items.length > 8;
+
+      if (shouldAppendOnly) {
         const added = appendFreshToQueue(freshInMode);
         if (added > 0) showToast(`새 소식 +${added}건 재생목록 뒤에 추가됨`);
         else showToast("새로운 소식이 없습니다 (최신 상태)");
         return;
       }
 
-      if (markIncomingNew && freshAll.length > 0) {
+      if (markIncomingNew && freshAll.length > 0 && !forceRebuild) {
         state.newlyAddedIds.clear();
         freshAll.forEach((it) => state.newlyAddedIds.add(it.id));
       } else {
@@ -1888,9 +1920,19 @@
       computeViewFromRaw();
 
       if (forceRefresh) {
-        const label =
-          state.mode === "live" ? "실시간 뉴스" : state.mode === "community" ? "커뮤니티 이슈" : "주요뉴스";
-        showToast(`${label} ${state.items.length}건 갱신 완료`);
+        showToast(
+          `웹 일괄 업데이트 완료 · 뉴스 ${nextNews.length}건 · 커뮤 ${nextComm.length}건 (표시 ${state.items.length}건)`,
+          "",
+          null,
+          2800
+        );
+      } else if ((data.refreshing || state.items.length < 10) && startupSyncTries < 8) {
+        // Engine is still completing Phase 1/2 live fetch — auto-sync smoothly in 2.5s
+        startupSyncTries += 1;
+        clearTimeout(startupSyncTimer);
+        startupSyncTimer = setTimeout(() => {
+          fetchNews(false, false, true);
+        }, 2500);
       }
     } catch (err) {
       if (state.rawNews.length || state.rawCommunity.length) {
@@ -1903,6 +1945,12 @@
     } finally {
       dom.btnRefresh.classList.remove("spinning");
     }
+  }
+
+  async function runFullWebBatchUpdate() {
+    closeAllDrawers();
+    showToast("웹에서 31개 뉴스·커뮤니티 일괄 조회 중...", "", null, 4000);
+    await fetchNews(true, false, true);
   }
 
   async function pollLiveStream() {
@@ -2069,6 +2117,7 @@
     dom.btnInterests.addEventListener("click", () => openDrawer("interests"));
     dom.btnResetInterests.addEventListener("click", resetInterests);
     if (dom.btnApplyInterests) dom.btnApplyInterests.addEventListener("click", applyInterestsToFeed);
+    if (dom.btnWebBatchUpdate) dom.btnWebBatchUpdate.addEventListener("click", runFullWebBatchUpdate);
     if (dom.optIncomingAppend) dom.optIncomingAppend.addEventListener("click", () => setIncomingMode("append"));
     if (dom.optIncomingBanner) dom.optIncomingBanner.addEventListener("click", () => setIncomingMode("banner"));
 
